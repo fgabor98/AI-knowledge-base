@@ -338,6 +338,654 @@ A senior design is not the most abstract design. It is the smallest structure th
 6. Compare direct calls and a function table for code size and worst-case latency on the target.
 7. Define compile-time configuration checks for two boards and one unsupported feature combination.
 
+### Model Answers
+
+Try each exercise before opening its answer. Where an exercise asks you to build
+something, the answer shows one good solution, not the only one.
+
+??? note "Exercise 1: layers of a sensor product"
+    A temperature logger that samples an I2C sensor, applies alarm limits, and reports
+    over a radio:
+
+    ```mermaid
+    flowchart TB
+        A["Application policy<br/>alarm limits, reporting interval, what to do on failure"]
+        S["Services<br/>sampling and filtering, alarm state machine, report encoder"]
+        P["Ports (interfaces)<br/>sensor_port, clock_port, radio_port, storage_port"]
+        D["Adapters and drivers<br/>tmp117 driver, I2C driver, radio driver, flash driver"]
+        B["Board support<br/>pins, clocks, interrupt priorities, I2C bus 1 at 400 kHz"]
+        R["Registers and runtime<br/>vendor headers, startup, linker script"]
+        F["Host fakes<br/>scripted sensor, fake clock, recording radio"]
+        A --> S --> P
+        D -. implements .-> P
+        F -. implements .-> P
+        D --> B --> R
+    ```
+
+    How to read it:
+
+    - **Arrows point at what a layer uses.** Nothing points up: the alarm logic never
+      includes a driver header, and the driver never calls application policy.
+    - **The ports belong to the services.** They are written in service terms
+      ("read a temperature in hundredths of a degree") and not in hardware terms ("read
+      register 0x00"). The drivers implement them, and so do the host fakes, so everything
+      above the ports runs in host tests.
+    - **Board support is the only layer that knows this PCB.** A new board revision
+      changes it and nothing above it.
+    - **Register access is at the bottom and stays there.** A `volatile` register
+      structure must not appear in any header above the driver layer.
+
+??? note "Exercise 2: a hardware dependency moved behind a port"
+    [APIs exercise 5](api-and-opaque-types.md#model-answers) does this for an ADC.
+    Here it is applied to a debounced button. The original read `GPIOA->IDR` and called
+    `HAL_GetTick()` directly:
+
+    ```c
+    #include <assert.h>
+    #include <stdbool.h>
+    #include <stdint.h>
+
+    /* The port: everything the debouncer needs from the board, and nothing more. */
+    struct button_port {
+        bool (*is_pressed)(void *context);
+        uint32_t (*now_ms)(void *context);
+        void *context;
+    };
+
+    #define DEBOUNCE_MS 20u
+
+    struct debouncer {
+        const struct button_port *port;
+        bool stable;                /* the debounced state */
+        bool candidate;             /* the raw state we are timing */
+        uint32_t since;             /* when candidate was first seen */
+    };
+
+    /* Call periodically. Returns true once per accepted press. */
+    bool debouncer_poll(struct debouncer *debouncer)
+    {
+        const struct button_port *port = debouncer->port;
+        bool raw = port->is_pressed(port->context);
+        uint32_t now = port->now_ms(port->context);
+
+        if (raw != debouncer->candidate) {
+            debouncer->candidate = raw;
+            debouncer->since = now;
+            return false;
+        }
+        if (raw != debouncer->stable && now - debouncer->since >= DEBOUNCE_MS) {
+            debouncer->stable = raw;
+            return raw;             /* report presses, not releases */
+        }
+        return false;
+    }
+
+    /* ---- host fake: a scripted input level per millisecond ---- */
+    struct fake_button {
+        const char *level;          /* one character per ms: '1' pressed, '0' released */
+        uint32_t now;
+    };
+
+    static bool fake_is_pressed(void *context)
+    {
+        struct fake_button *fake = context;
+
+        return fake->level[fake->now] == '1';
+    }
+
+    static uint32_t fake_now(void *context) { return ((struct fake_button *)context)->now; }
+
+    static unsigned int count_presses(const char *level)
+    {
+        struct fake_button fake = { level, 0u };
+        const struct button_port port = { fake_is_pressed, fake_now, &fake };
+        struct debouncer debouncer = { &port, false, false, 0u };
+        unsigned int presses = 0u;
+
+        for (; level[fake.now] != '\0'; fake.now++) {
+            presses += debouncer_poll(&debouncer);
+        }
+        return presses;
+    }
+
+    int main(void)
+    {
+        assert(count_presses("0000111111111111111111111111110000") == 1u);     /* clean press */
+        assert(count_presses("0101101011111111111111111111111000") == 1u);     /* bounce, then press */
+        assert(count_presses("0011111111000000000000000000000000") == 0u);     /* 8 ms glitch */
+        assert(count_presses("1111111111111111111111100000000000"
+                             "0000000000000000000001111111111111"
+                             "1111111111111") == 2u);                          /* two presses */
+        return 0;
+    }
+    ```
+
+    The port has two functions because the debouncer needs two things: the input level
+    and the time. The fake replays one character per millisecond. Bounce, glitches
+    shorter than 20 ms, and repeated presses therefore become one-line test cases, which
+    are nearly impossible to reproduce on purpose with a real button. The target adapter
+    is two lines: `is_pressed` reads the GPIO bit (inverted, if the button pulls the pin
+    low), and `now_ms` returns the tick counter.
+
+??? note "Exercise 3: pure transitions, with side effects kept apart"
+    ```c
+    #include <assert.h>
+
+    enum connection_state { CONNECTION_DOWN, CONNECTION_CONNECTING, CONNECTION_UP, CONNECTION_FAULT,
+                            CONNECTION_STATE_COUNT };
+    enum connection_event { EVENT_START, EVENT_CONNECTED, EVENT_TIMEOUT, EVENT_STOP, EVENT_ERROR,
+                            EVENT_COUNT };
+    enum connection_action { ACTION_NONE, ACTION_DIAL, ACTION_HANG_UP, ACTION_REPORT_FAULT };
+
+    struct transition {
+        enum connection_state next;
+        enum connection_action action;
+    };
+
+    /* Pure: no I/O, no globals. The whole behavior is visible in the return value. */
+    struct transition connection_step(enum connection_state state, enum connection_event event)
+    {
+        switch (state) {
+        case CONNECTION_DOWN:
+            if (event == EVENT_START) {
+                return (struct transition){ CONNECTION_CONNECTING, ACTION_DIAL };
+            }
+            break;
+        case CONNECTION_CONNECTING:
+            if (event == EVENT_CONNECTED) {
+                return (struct transition){ CONNECTION_UP, ACTION_NONE };
+            }
+            if (event == EVENT_TIMEOUT || event == EVENT_ERROR) {
+                return (struct transition){ CONNECTION_FAULT, ACTION_REPORT_FAULT };
+            }
+            if (event == EVENT_STOP) {
+                return (struct transition){ CONNECTION_DOWN, ACTION_HANG_UP };
+            }
+            break;
+        case CONNECTION_UP:
+            if (event == EVENT_STOP) {
+                return (struct transition){ CONNECTION_DOWN, ACTION_HANG_UP };
+            }
+            if (event == EVENT_ERROR) {
+                return (struct transition){ CONNECTION_FAULT, ACTION_REPORT_FAULT };
+            }
+            break;
+        case CONNECTION_FAULT:
+            if (event == EVENT_STOP) {
+                return (struct transition){ CONNECTION_DOWN, ACTION_HANG_UP };
+            }
+            break;
+        case CONNECTION_STATE_COUNT:
+            return (struct transition){ CONNECTION_FAULT, ACTION_REPORT_FAULT };
+        }
+        return (struct transition){ state, ACTION_NONE };   /* event ignored in this state */
+    }
+
+    /* The controller: the only place that performs actions. */
+    struct modem_port {
+        void (*dial)(void *context);
+        void (*hang_up)(void *context);
+        void (*report_fault)(void *context);
+        void *context;
+    };
+
+    void connection_handle(enum connection_state *state, enum connection_event event,
+                           const struct modem_port *port)
+    {
+        struct transition t = connection_step(*state, event);
+
+        switch (t.action) {
+        case ACTION_DIAL:         port->dial(port->context);         break;
+        case ACTION_HANG_UP:      port->hang_up(port->context);      break;
+        case ACTION_REPORT_FAULT: port->report_fault(port->context); break;
+        case ACTION_NONE:                                            break;
+        }
+        *state = t.next;
+    }
+
+    /* ---- exhaustive test: every state x event, against an expected table ---- */
+    #define D CONNECTION_DOWN
+    #define C CONNECTION_CONNECTING
+    #define U CONNECTION_UP
+    #define F CONNECTION_FAULT
+
+    static const struct transition expected[CONNECTION_STATE_COUNT][EVENT_COUNT] = {
+        /*        START                  CONNECTED          TIMEOUT                     STOP                   ERROR */
+        [D] = { { C, ACTION_DIAL }, { D, ACTION_NONE }, { D, ACTION_NONE },          { D, ACTION_NONE },    { D, ACTION_NONE } },
+        [C] = { { C, ACTION_NONE }, { U, ACTION_NONE }, { F, ACTION_REPORT_FAULT }, { D, ACTION_HANG_UP }, { F, ACTION_REPORT_FAULT } },
+        [U] = { { U, ACTION_NONE }, { U, ACTION_NONE }, { U, ACTION_NONE },          { D, ACTION_HANG_UP }, { F, ACTION_REPORT_FAULT } },
+        [F] = { { F, ACTION_NONE }, { F, ACTION_NONE }, { F, ACTION_NONE },          { D, ACTION_HANG_UP }, { F, ACTION_NONE } },
+    };
+
+    int main(void)
+    {
+        for (int s = 0; s < CONNECTION_STATE_COUNT; s++) {
+            for (int e = 0; e < EVENT_COUNT; e++) {
+                struct transition t = connection_step((enum connection_state)s, (enum connection_event)e);
+
+                assert(t.next == expected[s][e].next && t.action == expected[s][e].action);
+            }
+        }
+        return 0;
+    }
+    ```
+
+    `connection_step` returns the next state *and* the action to perform. It is a pure
+    function, so the test can try all 20 state and event pairs against a table in
+    microseconds. `connection_handle` is the only code that touches the modem, and it
+    has no decisions to test.
+
+    Writing the expected table found a gap in the page's version: `EVENT_STOP` while
+    `CONNECTION_CONNECTING` was ignored, so a connection attempt could not be stopped.
+    Here it hangs up. An exhaustive table forces a decision for every cell. A
+    `switch` only shows the cases somebody thought of.
+
+??? note "Exercise 4: an event queue with explicit overflow and shutdown"
+    ```c
+    #include <assert.h>
+    #include <pthread.h>
+    #include <stdatomic.h>
+    #include <stdbool.h>
+    #include <stdint.h>
+
+    struct event {
+        uint8_t type;
+        uint32_t value;
+    };
+
+    #define QUEUE_CAPACITY 8u       /* a power of two, so the free-running indices wrap cleanly */
+
+    /*
+     * One producer (an ISR) and one consumer (a task).
+     * Overflow: the NEW event is dropped and counted; queued events are never overwritten.
+     * Shutdown: stop the producer first (disable its interrupt), then queue_close().
+     * The consumer drains what is left and then gets QUEUE_CLOSED.
+     */
+    struct event_queue {
+        struct event items[QUEUE_CAPACITY];
+        atomic_uint head;           /* next write; only the producer stores it */
+        atomic_uint tail;           /* next read; only the consumer stores it */
+        atomic_bool closed;
+        atomic_uint dropped;
+    };
+
+    enum queue_result { QUEUE_OK, QUEUE_FULL, QUEUE_EMPTY, QUEUE_CLOSED };
+
+    enum queue_result queue_post(struct event_queue *queue, struct event event)
+    {
+        unsigned int head = atomic_load_explicit(&queue->head, memory_order_relaxed);
+        unsigned int tail = atomic_load_explicit(&queue->tail, memory_order_acquire);
+
+        if (atomic_load_explicit(&queue->closed, memory_order_relaxed)) {
+            return QUEUE_CLOSED;
+        }
+        if (head - tail == QUEUE_CAPACITY) {
+            atomic_fetch_add_explicit(&queue->dropped, 1u, memory_order_relaxed);
+            return QUEUE_FULL;
+        }
+        queue->items[head % QUEUE_CAPACITY] = event;
+        atomic_store_explicit(&queue->head, head + 1u, memory_order_release);   /* publish */
+        return QUEUE_OK;
+    }
+
+    enum queue_result queue_take(struct event_queue *queue, struct event *event)
+    {
+        unsigned int tail = atomic_load_explicit(&queue->tail, memory_order_relaxed);
+        unsigned int head = atomic_load_explicit(&queue->head, memory_order_acquire);
+
+        if (head == tail) {
+            return atomic_load_explicit(&queue->closed, memory_order_acquire) ? QUEUE_CLOSED
+                                                                              : QUEUE_EMPTY;
+        }
+        *event = queue->items[tail % QUEUE_CAPACITY];
+        atomic_store_explicit(&queue->tail, tail + 1u, memory_order_release);   /* free the slot */
+        return QUEUE_OK;
+    }
+
+    void queue_close(struct event_queue *queue)
+    {
+        atomic_store_explicit(&queue->closed, true, memory_order_release);
+    }
+
+    /* ---- tests ---- */
+    static struct event_queue queue;
+
+    static void *producer(void *arg)
+    {
+        (void)arg;
+        for (uint32_t i = 0; i < 100000u; i++) {
+            while (queue_post(&queue, (struct event){ 1u, i }) == QUEUE_FULL) {
+            }
+        }
+        return NULL;
+    }
+
+    int main(void)
+    {
+        struct event event;
+        pthread_t thread;
+
+        /* overflow: 8 fit, the 9th and 10th are dropped and counted, order is kept */
+        for (uint32_t i = 0; i < 10u; i++) {
+            (void)queue_post(&queue, (struct event){ 0u, i });
+        }
+        assert(atomic_load(&queue.dropped) == 2u);
+        for (uint32_t i = 0; i < 8u; i++) {
+            assert(queue_take(&queue, &event) == QUEUE_OK && event.value == i);
+        }
+        assert(queue_take(&queue, &event) == QUEUE_EMPTY);
+
+        /* two threads: every event arrives once, in order */
+        pthread_create(&thread, NULL, producer, NULL);
+        for (uint32_t expected = 0; expected < 100000u;) {
+            if (queue_take(&queue, &event) == QUEUE_OK) {
+                assert(event.value == expected);
+                expected++;
+            }
+        }
+        pthread_join(thread, NULL);
+
+        /* shutdown: events queued before close are still delivered */
+        (void)queue_post(&queue, (struct event){ 2u, 7u });
+        queue_close(&queue);
+        assert(queue_post(&queue, (struct event){ 2u, 8u }) == QUEUE_CLOSED);
+        assert(queue_take(&queue, &event) == QUEUE_OK && event.value == 7u);
+        assert(queue_take(&queue, &event) == QUEUE_CLOSED);
+        return 0;
+    }
+    ```
+
+    The policies are written in the comment at the top, because callers depend on
+    them:
+
+    - **Overflow drops the new event and counts it.** The producer is an ISR and cannot
+      wait. Overwriting the oldest event would silently reorder history. The `dropped`
+      counter makes overload visible in diagnostics. A queue of "sample ready" events
+      could instead coalesce them into one, which is a different, equally explicit policy.
+    - **Shutdown drains.** Events queued before `queue_close` are still delivered, then
+      `QUEUE_CLOSED` tells the consumer to exit. The comment requires stopping the producer
+      first. Otherwise an ISR that checked `closed` just before the close could publish
+      an event after the consumer has left.
+
+    The two-thread test sends 100,000 events through an 8-slot queue under TSan, which
+    checks the acquire and release pairs on `head` and `tail`.
+
+??? note "Exercise 5: a dispatch chain converted to a table"
+    The chain it replaces:
+
+    <!-- c-check: skip -- the "before" code; handlers as declared in the table version below -->
+
+    ```c
+    if (command == 0x01u) {
+        result = handle_start(context, data, length);
+    } else if (command == 0x02u) {
+        result = handle_stop(context, data, length);
+    } else if (command == 0x10u) {
+        result = handle_status(context, data, length);
+    } else {
+        result = -1;
+    }
+    ```
+
+    ```c
+    #include <assert.h>
+    #include <stdbool.h>
+    #include <stddef.h>
+    #include <stdint.h>
+
+    typedef int (*command_fn)(void *context, const uint8_t *data, size_t length);
+
+    struct command_handler {
+        unsigned int command;
+        command_fn handle;
+    };
+
+    #define DISPATCH_UNKNOWN (-100)         /* distinct from any handler's own error codes */
+
+    static int handle_start(void *c, const uint8_t *d, size_t n) { (void)c; (void)d; (void)n; return 1; }
+    static int handle_stop(void *c, const uint8_t *d, size_t n) { (void)c; (void)d; (void)n; return 2; }
+    static int handle_status(void *c, const uint8_t *d, size_t n) { (void)c; (void)d; (void)n; return 3; }
+
+    static const struct command_handler handlers[] = {
+        { 0x01u, handle_start },
+        { 0x02u, handle_stop },
+        { 0x10u, handle_status },
+    };
+
+    #define HANDLER_COUNT (sizeof handlers / sizeof handlers[0])
+
+    /* For a unit test or init: no NULL handlers, no key listed twice. */
+    bool command_table_valid(const struct command_handler *table, size_t count)
+    {
+        for (size_t i = 0; i < count; i++) {
+            if (table[i].handle == NULL) {
+                return false;
+            }
+            for (size_t j = i + 1u; j < count; j++) {
+                if (table[i].command == table[j].command) {
+                    return false;   /* the second entry would never run */
+                }
+            }
+        }
+        return true;
+    }
+
+    int dispatch_command(const struct command_handler *table, size_t count, unsigned int command,
+                         void *context, const uint8_t *data, size_t length)
+    {
+        for (size_t i = 0; i < count; i++) {
+            if (table[i].command == command) {
+                return table[i].handle(context, data, length);
+            }
+        }
+        return DISPATCH_UNKNOWN;
+    }
+
+    int main(void)
+    {
+        static const struct command_handler duplicate[] = {
+            { 0x01u, handle_start }, { 0x02u, handle_stop }, { 0x01u, handle_status },
+        };
+        static const struct command_handler missing[] = {
+            { 0x01u, handle_start }, { 0x02u, NULL },
+        };
+
+        assert(command_table_valid(handlers, HANDLER_COUNT));
+        assert(!command_table_valid(duplicate, 3u));
+        assert(!command_table_valid(missing, 2u));
+
+        assert(dispatch_command(handlers, HANDLER_COUNT, 0x02u, NULL, NULL, 0u) == 2);
+        assert(dispatch_command(handlers, HANDLER_COUNT, 0x10u, NULL, NULL, 0u) == 3);
+        assert(dispatch_command(handlers, HANDLER_COUNT, 0x03u, NULL, NULL, 0u) == DISPATCH_UNKNOWN);
+        assert(dispatch_command(handlers, HANDLER_COUNT, 0u, NULL, NULL, 0u) == DISPATCH_UNKNOWN);
+        return 0;
+    }
+    ```
+
+    The table fixes some failure modes of the chain but adds others, and the test covers both:
+
+    - **Duplicate keys:** a `switch` rejects a duplicate `case` label at compile time, but
+      an `if` chain and a table accept one silently, and the second entry never runs.
+      `command_table_valid` finds it, and its O(n²) loop costs nothing in a unit test.
+    - **Unknown keys:** `-1` was ambiguous, because a handler can return it too.
+      `DISPATCH_UNKNOWN` is a value no handler uses.
+    - **NULL handlers:** impossible in a chain, possible in a table. Validated too.
+
+    For a few dozen commands a linear scan is fine. For more, sort the table by key, check
+    the order in the same test, and use a binary search.
+
+??? note "Exercise 6: direct calls versus a function table, size and latency"
+    A loop that reads a value through each kind of call:
+
+    ```c
+    #include <stdint.h>
+
+    uint16_t adc_read(void);
+
+    struct adc_ops {
+        uint16_t (*read)(void *context);
+    };
+
+    uint32_t sum_direct(unsigned int count)
+    {
+        uint32_t sum = 0u;
+
+        for (unsigned int i = 0; i < count; i++) {
+            sum += adc_read();
+        }
+        return sum;
+    }
+
+    uint32_t sum_table(const struct adc_ops *ops, void *context, unsigned int count)
+    {
+        uint32_t sum = 0u;
+
+        for (unsigned int i = 0; i < count; i++) {
+            sum += ops->read(context);
+        }
+        return sum;
+    }
+    ```
+
+    Measured on x86-64 with GCC 13 at `-Os`:
+
+    ```text
+    $ nm --size-sort -S calls.o
+    0000000000000000 000000000000002a T sum_direct
+    000000000000002a 000000000000003a T sum_table
+    ```
+
+    The loop bodies differ in two instructions. The table version must pass the context
+    (`mov %r14,%rdi`) and calls through memory (`call *0x0(%r13)`), and the function grows
+    from 42 to 58 bytes because it keeps two more values in callee-saved registers. Two
+    effects matter more than these bytes:
+
+    - **No inlining.** If `adc_read` is visible (a `static inline`, or LTO), the direct
+      version can inline it and optimize across the call. The indirect call stays a call,
+      unless the compiler can prove which table is used.
+    - **The pointer is reloaded every iteration.** `ops->read` is read from memory on each
+      pass, because the call might change it. On a microcontroller that is a flash read,
+      with wait states if the table is in flash.
+
+    On a Cortex-M4 the call itself costs about the same either way, because neither `bl`
+    nor `blx` is predicted and both refill the pipeline. The table adds a load. That comes
+    from the core's documented timing, **not from a measurement here**. To measure,
+    use the DWT cycle counter on the target and record the worst case, not the average:
+
+    ```c
+    #include <stdint.h>
+
+    /* Cortex-M3/M4/M7 cycle counter (DWT). Not present on Cortex-M0/M0+. */
+    #define DEMCR      (*(volatile uint32_t *)0xE000EDFCu)
+    #define DWT_CTRL   (*(volatile uint32_t *)0xE0001000u)
+    #define DWT_CYCCNT (*(volatile uint32_t *)0xE0001004u)
+
+    struct adc_ops {
+        uint16_t (*read)(void *context);
+    };
+
+    uint32_t sum_direct(unsigned int count);
+    uint32_t sum_table(const struct adc_ops *ops, void *context, unsigned int count);
+
+    /* Worst case over many runs, with interrupts enabled as in production. */
+    uint32_t worst_cycles(const struct adc_ops *ops, int use_table)
+    {
+        uint32_t worst = 0u;
+
+        DEMCR |= 1u << 24;                  /* TRCENA: enable the DWT block */
+        DWT_CTRL |= 1u;                     /* CYCCNTENA */
+        for (int run = 0; run < 10000; run++) {
+            uint32_t start = DWT_CYCCNT;
+
+            (void)(use_table ? sum_table(ops, 0, 1u) : sum_direct(1u));
+            uint32_t cycles = DWT_CYCCNT - start;
+            worst = cycles > worst ? cycles : worst;
+        }
+        return worst;
+    }
+    ```
+
+    Run it with the caches and flash accelerator in their production state and with
+    interrupts enabled. For an interrupt path, use the worst case to decide. For a
+    command handler that runs ten times a second, the difference does not matter, and a
+    table that makes testing easier is the better choice.
+
+??? note "Exercise 7: configuration checks for two boards and an unsupported combination"
+    [Translation Units exercise 5](translation-units-and-headers.md#model-answers)
+    generates a header per board. This version derives the board's capabilities in one
+    header and checks the product's choices against them:
+
+    <!-- c-check: expect-error -->
+
+    ```c
+    /* product_config.h */
+    #ifndef PRODUCT_CONFIG_H
+    #define PRODUCT_CONFIG_H
+
+    /* The build selects exactly one board: -DBOARD_SMALL or -DBOARD_LARGE. */
+    #if defined(BOARD_SMALL) + defined(BOARD_LARGE) != 1
+    #error "Select exactly one of BOARD_SMALL and BOARD_LARGE"
+    #endif
+
+    /* What the board has: derived here, never passed on the command line. */
+    #if defined(BOARD_SMALL)
+    #define HAS_DMA 0
+    #define RAM_BYTES 20480u
+    #else
+    #define HAS_DMA 1
+    #define RAM_BYTES 131072u
+    #endif
+
+    /* Product choices, with defaults that are valid on every board. */
+    #ifndef FEATURE_DMA
+    #define FEATURE_DMA 0
+    #endif
+    #ifndef LOG_BUFFER_BYTES
+    #define LOG_BUFFER_BYTES 1024u
+    #endif
+
+    #if FEATURE_DMA && !HAS_DMA
+    #error "FEATURE_DMA=1 needs a board with DMA (BOARD_LARGE)"
+    #endif
+
+    #if LOG_BUFFER_BYTES > RAM_BYTES / 4u
+    #error "LOG_BUFFER_BYTES is more than a quarter of this board's RAM"
+    #endif
+
+    #endif
+    ```
+
+    The snippet checker compiles this header with no board selected, so the first
+    `#error` fires. That is correct behavior. A CI script makes the matrix explicit: every
+    supported configuration must build, and every unsupported one must *fail*:
+
+    ```sh
+    #!/bin/sh
+    # Every supported configuration must build; every unsupported one must not.
+    check() {
+        cc -std=c17 -Wall -Wundef -Werror -fsyntax-only -include product_config.h "$@" \
+            -x c /dev/null
+    }
+    status=0
+    for flags in "-DBOARD_SMALL" "-DBOARD_LARGE" "-DBOARD_LARGE -DFEATURE_DMA=1"; do
+        check $flags || { echo "FAIL: $flags should build"; status=1; }
+    done
+    for flags in "" "-DBOARD_SMALL -DBOARD_LARGE" "-DBOARD_SMALL -DFEATURE_DMA=1" \
+                 "-DBOARD_SMALL -DLOG_BUFFER_BYTES=8192u"; do
+        check $flags 2>/dev/null && { echo "FAIL: '$flags' should be rejected"; status=1; }
+    done
+    exit $status
+    ```
+
+    ```text
+    $ cc -std=c17 -fsyntax-only -include product_config.h -DBOARD_SMALL -DFEATURE_DMA=1 -x c /dev/null
+    ./product_config.h:28:2: error: #error "FEATURE_DMA=1 needs a board with DMA (BOARD_LARGE)"
+    ```
+
+    The negative cases are what keep the checks alive. Without them, deleting an
+    `#error` during a refactor passes CI. `defined(A) + defined(B) != 1` checks "exactly
+    one" in a single line, because `defined` evaluates to 0 or 1.
+
 ## Common Mistakes
 
 - Creating layers that only forward calls and add no boundary.

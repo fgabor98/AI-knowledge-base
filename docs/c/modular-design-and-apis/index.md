@@ -160,6 +160,105 @@ Build a small sensor service in two implementations:
 6. Compile with two board configurations and reject unsupported combinations.
 7. Review the resulting headers as if they were a long-lived product ABI.
 
+### Model Answer
+
+??? note "The sensor service, step by step"
+    Each step has a worked answer on one of the chapter's pages:
+
+    | Step | Answer to build on |
+    | --- | --- |
+    | 1. Public API with an opaque handle | [opaque UART](api-and-opaque-types.md#model-answers) (exercise 1): incomplete type, state checks in the module |
+    | 2. Host fake and target adapter behind one port | [`sensor_sample` and its fake ADC](api-and-opaque-types.md#model-answers) (exercise 5); [debouncer port](architecture-patterns.md#model-answers) (exercise 2) |
+    | 3. Init, shutdown, ownership, and error contracts | [asynchronous read contract](api-and-opaque-types.md#model-answers) (exercise 3); [idempotent rollback](ownership-and-resource-lifetimes.md#model-answers) (exercise 2); [output preserved on failure](error-handling.md#model-answers) (exercise 2) |
+    | 4. Sample-ready callback with context | [registration rules](callbacks-and-function-tables.md#model-answers) (exercise 1); [calling outside the lock, waiting on unregister](callbacks-and-function-tables.md#model-answers) (exercise 4) |
+    | 5. Fault injection | timeouts: [bounded retry](error-handling.md#model-answers) (exercise 3); short reads: [fake UART table](callbacks-and-function-tables.md#model-answers) (exercise 3); allocation failures: [publish only complete objects](ownership-and-resource-lifetimes.md#model-answers) (exercise 3); stale callbacks: [generation tokens](callbacks-and-function-tables.md#model-answers) (exercise 2) |
+    | 6. Two board configurations | [configuration matrix with negative cases](architecture-patterns.md#model-answers) (exercise 7) |
+    | 7. ABI review | below |
+
+    The public header that steps 1 to 4 produce:
+
+    ```c
+    /* sensor_service.h */
+    #ifndef SENSOR_SERVICE_H
+    #define SENSOR_SERVICE_H
+
+    #include <stddef.h>
+    #include <stdint.h>
+
+    #define SENSOR_SERVICE_API_VERSION 1u
+
+    typedef struct sensor_service sensor_service_t;         /* opaque */
+
+    /* Stable values (logged and reported): append only. */
+    enum sensor_status {
+        SENSOR_STATUS_OK = 0,
+        SENSOR_STATUS_BAD_ARGUMENT = 1,
+        SENSOR_STATUS_BAD_STATE = 2,
+        SENSOR_STATUS_NO_MEMORY = 3,
+        SENSOR_STATUS_TIMEOUT = 4,
+        SENSOR_STATUS_IO_ERROR = 5
+    };
+
+    /* What the service needs from the platform: a target adapter or a host fake. */
+    struct sensor_port {
+        /* Starts one conversion. The adapter later calls sensor_service_on_conversion()
+           with the same token. Returns 0 if started. */
+        int (*start_conversion)(void *context, uint32_t token);
+        uint32_t (*now_ms)(void *context);
+        void *context;                      /* must outlive the service */
+    };
+
+    /* Sample-ready callback. Runs in the task that calls sensor_service_poll(), never in
+       an ISR. temperature is in hundredths of a degree Celsius. May call any sensor_service
+       function except sensor_service_destroy. */
+    typedef void (*sensor_sample_fn)(void *context, enum sensor_status status,
+                                     int32_t temperature);
+
+    struct sensor_config {
+        uint32_t size;                      /* sizeof(struct sensor_config) */
+        uint32_t period_ms;                 /* 10 .. 60000 */
+        uint32_t timeout_ms;                /* per conversion; less than period_ms */
+        sensor_sample_fn on_sample;         /* required */
+        void *on_sample_context;            /* must stay valid until sensor_service_destroy returns */
+    };
+
+    /* Creation and shutdown: task context. On failure *service is NULL and nothing is held. */
+    enum sensor_status sensor_service_create(const struct sensor_port *port,
+                                             const struct sensor_config *config,
+                                             sensor_service_t **service);
+
+    /* Stops sampling, waits for a running callback, releases everything. NULL is a no-op.
+       After it returns, no callback runs and port and contexts may be freed. */
+    void sensor_service_destroy(sensor_service_t *service);
+
+    /* Task context; never blocks. Runs due work and delivers callbacks. */
+    void sensor_service_poll(sensor_service_t *service);
+
+    /* Called by the adapter from the conversion-complete ISR. Bounded; ISR-safe.
+       status is 0 on success. A stale token (after a timeout or restart) is ignored. */
+    void sensor_service_on_conversion(sensor_service_t *service, uint32_t token,
+                                      int status, uint16_t raw);
+
+    #endif
+    ```
+
+    The step-7 review, reading the header as if it had to stay compatible for ten years:
+
+    | Question | Answer in this header | Remaining risk |
+    | --- | --- | --- |
+    | Can callers depend on the layout? | no: `sensor_service_t` is opaque | none |
+    | Can the configuration grow? | yes: `size` comes first; new fields are appended and missing ones defaulted ([APIs exercise 2](api-and-opaque-types.md#model-answers)) | the port structure has no size field; adding an operation breaks old adapters |
+    | Are the status values stable? | numbered, append-only | `enum` size crosses the boundary in return values; fine within one firmware image, but not for a plugin ABI |
+    | Units clear? | ms, hundredths of °C, in the comments and names | a later sensor with finer resolution needs a new field, not a new meaning for this one |
+    | Execution context of each call? | stated per function | not enforced; an `assert` that checks "not in ISR" on the target would enforce it |
+    | Ownership and lifetime? | port and contexts outlive the service; destroy waits for callbacks | stated in prose only, and C cannot check it |
+    | Failure leaves what behind? | create: nothing; poll: a status in the callback | none |
+    | Version visible? | `SENSOR_SERVICE_API_VERSION` | there is no runtime query, so a binary cannot check the version of the library it is linked with |
+
+    The two "remaining risk" rows a reviewer would push to fix before release are the
+    port structure without a size field and the missing runtime version query. Both are
+    cheap to add now and impossible to add later without breaking callers.
+
 ## Related Topics
 
 - [Language Fundamentals](../language-fundamentals/index.md)
