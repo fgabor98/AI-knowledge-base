@@ -64,9 +64,9 @@ When a page is added, it prints the line to add here.
 
 ## Modular Design And APIs
 
-- [ ] [Overview](modular-design-and-apis/index.md)
-- [ ] [Translation Units And Headers](modular-design-and-apis/translation-units-and-headers.md)
-- [ ] [Preprocessor And Macros](modular-design-and-apis/preprocessor-and-macros.md)
+- [x] [Overview](modular-design-and-apis/index.md)
+- [x] [Translation Units And Headers](modular-design-and-apis/translation-units-and-headers.md)
+- [x] [Preprocessor And Macros](modular-design-and-apis/preprocessor-and-macros.md)
 - [ ] [APIs And Opaque Types](modular-design-and-apis/api-and-opaque-types.md)
 - [ ] [Ownership And Resource Lifetimes](modular-design-and-apis/ownership-and-resource-lifetimes.md)
 - [ ] [Error Handling](modular-design-and-apis/error-handling.md)

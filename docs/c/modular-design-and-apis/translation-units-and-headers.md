@@ -269,6 +269,304 @@ Use tooling to enforce order and identify unused or transitive includes. Removin
 5. Generate a configuration header for two boards and make unsupported combinations fail at compile time.
 6. Compare preprocessed output before and after removing a transitive include.
 
+### Model Answers
+
+Try each exercise before opening its answer. Where an exercise asks you to build
+something, the answer shows one good solution, not the only one.
+
+??? note "Exercise 1: a two-file module with a unit test"
+    ```c
+    /* avg_filter.h */
+    #ifndef AVG_FILTER_H
+    #define AVG_FILTER_H
+
+    #include <stdint.h>
+
+    #define AVG_FILTER_WINDOW 4u
+
+    /* Complete so callers can allocate it; the members are private by convention. */
+    struct avg_filter {
+        uint16_t samples[AVG_FILTER_WINDOW];
+        uint32_t sum;
+        uint8_t next;
+        uint8_t count;
+    };
+
+    /* Samples rejected as outside the 12-bit ADC range, by all filters. Read-only for callers. */
+    extern uint32_t avg_filter_rejected;
+
+    void avg_filter_init(struct avg_filter *filter);
+    uint16_t avg_filter_add(struct avg_filter *filter, uint16_t sample);
+
+    #endif
+    ```
+
+    ```c
+    /* avg_filter.c */
+    #include "avg_filter.h"         /* own header first */
+
+    #include <string.h>
+
+    uint32_t avg_filter_rejected;   /* the one definition */
+
+    static int sample_is_valid(uint16_t sample)     /* private helper: internal linkage */
+    {
+        return sample <= 4095u;
+    }
+
+    void avg_filter_init(struct avg_filter *filter)
+    {
+        memset(filter, 0, sizeof *filter);
+    }
+
+    uint16_t avg_filter_add(struct avg_filter *filter, uint16_t sample)
+    {
+        if (!sample_is_valid(sample)) {
+            avg_filter_rejected++;
+        } else {
+            if (filter->count == AVG_FILTER_WINDOW) {
+                filter->sum -= filter->samples[filter->next];
+            } else {
+                filter->count++;
+            }
+            filter->samples[filter->next] = sample;
+            filter->sum += sample;
+            filter->next = (uint8_t)((filter->next + 1u) % AVG_FILTER_WINDOW);
+        }
+        return filter->count == 0u ? 0u : (uint16_t)(filter->sum / filter->count);
+    }
+    ```
+
+    ```c
+    /* avg_filter_test.c */
+    #include "avg_filter.h"
+
+    #include <assert.h>
+
+    int main(void)
+    {
+        struct avg_filter filter;
+
+        avg_filter_init(&filter);
+        assert(avg_filter_add(&filter, 100u) == 100u);          /* partial window */
+        assert(avg_filter_add(&filter, 200u) == 150u);
+        assert(avg_filter_add(&filter, 5000u) == 150u);         /* rejected, average unchanged */
+        assert(avg_filter_rejected == 1u);
+        avg_filter_add(&filter, 300u);
+        avg_filter_add(&filter, 400u);
+        assert(avg_filter_add(&filter, 500u) == 350u);          /* window slid: 200..500 */
+        return 0;
+    }
+    ```
+
+    ```text
+    $ gcc -std=c17 -Wall -Wextra -Werror -fsanitize=address,undefined avg_filter.c avg_filter_test.c && ./a.out
+    $ nm avg_filter.o
+    0000000000000045 T avg_filter_add
+    000000000000001c T avg_filter_init
+    0000000000000000 B avg_filter_rejected
+                     U memset
+    0000000000000000 t sample_is_valid
+    ```
+
+    `nm` confirms the boundary: the API and the object are `T`/`B` (external), and the
+    helper is `t` (internal), so no other file can call it or collide with its name. The
+    structure is complete in the header because callers allocate it. When they should not
+    see the members, use an opaque type, as in
+    [APIs And Opaque Types](api-and-opaque-types.md#model-answers).
+
+??? note "Exercise 2: a smoke test for every public header"
+    ```sh
+    #!/bin/sh
+    # Each public header must compile alone, and twice (include guard).
+    status=0
+    for header in include/*.h; do
+        name=${header#include/}
+        if ! printf '#include "%s"\n#include "%s"\n' "$name" "$name" |
+            cc -std=c17 -Wall -Wextra -Werror -Iinclude -fsyntax-only -x c -; then
+            printf 'FAIL: %s\n' "$header"
+            status=1
+        fi
+    done
+    exit $status
+    ```
+
+    Two typical failures it finds (GCC 13, notes trimmed):
+
+    ```text
+    include/noguard.h:1:8: error: redefinition of 'struct point'
+    FAIL: include/noguard.h
+    include/ring.h:8:55: error: unknown type name 'size_t'
+    include/ring.h:5:1: note: 'size_t' is defined in header '<stddef.h>'; did you forget to '#include <stddef.h>'?
+    FAIL: include/ring.h
+    ```
+
+    `ring.h` compiled in the project only because every user happened to include
+    `<stddef.h>` first. Generating one `.c` file per header instead of piping works the same
+    and lets the build system cache the results. `-Werror` matters here: an include cycle
+    shows up as a warning, not an error (see exercise 4).
+
+??? note "Exercise 3: a global definition in a header"
+    `config.h` contains `unsigned int retry_limit = 3;` and is included by `config.c`
+    and `main.c`:
+
+    ```text
+    $ gcc -std=c17 -c config.c main.c && gcc config.o main.o
+    /usr/bin/ld: main.o:(.data+0x0): multiple definition of `retry_limit'; config.o:(.data+0x0): first defined here
+    collect2: error: ld returned 1 exit status
+    $ nm config.o main.o | grep retry
+    0000000000000000 D retry_limit
+    0000000000000000 D retry_limit
+    ```
+
+    Removing the initializer (`unsigned int retry_limit;`) gives the same error from
+    `.bss`, because GCC 10 and later default to `-fno-common`. With `-fcommon` it links
+    silently and merges the two, which is how such a bug survives on older toolchains
+    ([case study 14](../failure-case-studies/14-common-symbol-merge.md)). The fix:
+
+    ```c
+    /* retry_config.h */
+    #ifndef RETRY_CONFIG_H
+    #define RETRY_CONFIG_H
+
+    extern unsigned int retry_limit;    /* declaration: any number of files */
+
+    #endif
+    ```
+
+    ```c
+    /* retry_config.c */
+    #include "retry_config.h"
+
+    unsigned int retry_limit = 3;       /* definition: exactly one file */
+    ```
+
+    The include guard does not help, because it works inside one translation unit, and
+    each `.c` file is a separate one.
+
+??? note "Exercise 4: an include graph with a cycle"
+    A small subsystem: `logger.h` includes `sensor.h` for `struct sensor_reading`, and
+    `sensor.h` includes `logger.h` and `board.h`. `gcc -H` prints the tree (system headers
+    filtered out):
+
+    ```text
+    $ printf '#include "sensor.h"\n' > smoke.c
+    $ gcc -std=c17 -Wall -H -fsyntax-only smoke.c 2>&1 | grep -v /usr/
+    . sensor.h
+    .. board.h
+    .. logger.h
+    ... sensor.h
+    logger.h:4:34: warning: 'struct sensor_reading' declared inside parameter list will not be visible outside of this definition or declaration
+    ```
+
+    `app.c` includes `logger.h` first and compiles cleanly, so the cycle stays hidden until
+    some file includes `sensor.h` first. The guard then makes the inner `sensor.h` empty,
+    and `logger.h` sees the structure before its definition. `gcc -MM app.c` gives the
+    same edges in Makefile form, which is easy to turn into a graph:
+
+    ```mermaid
+    flowchart LR
+        app.c --> logger.h
+        logger.h -- "struct sensor_reading" --> sensor.h
+        sensor.h -- "cycle: nothing used" --> logger.h
+        sensor.h -- "only the .c needs it" --> board.h
+    ```
+
+    The fixes:
+
+    - `logger.h` needs only a pointer, so `struct sensor_reading;` replaces the include;
+    - `sensor.h` uses nothing from `logger.h`; drop the include;
+    - `board.h` (register addresses, `BOARD_ADC_CHANNELS`) is needed only by `sensor.c`;
+      including it in the public header leaked the board into every caller.
+
+    After the change, the graph is a tree with `stdint.h` at the bottom.
+
+??? note "Exercise 5: a generated configuration header for two boards"
+    The generator turns a board name into validated values. It also fails on an unknown
+    board, before the compiler runs:
+
+    ```sh
+    #!/bin/sh
+    # usage: gen-config.sh BOARD FEATURE_CAN > project_config.h
+    set -eu
+    case $1 in
+    rev_a) rev=1 has_can=0 channels=4 ;;
+    rev_b) rev=2 has_can=1 channels=8 ;;
+    *) printf 'gen-config.sh: unknown board %s\n' "$1" >&2; exit 1 ;;
+    esac
+    cat <<EOF
+    /* Generated by gen-config.sh $1 $2. Do not edit. */
+    #ifndef PROJECT_CONFIG_H
+    #define PROJECT_CONFIG_H
+
+    #define PROJECT_BOARD_REV $rev
+    #define PROJECT_HAS_CAN $has_can
+    #define PROJECT_MAX_CHANNELS ${channels}u
+    #define PROJECT_FEATURE_CAN $2
+
+    #include "config_check.h"
+
+    #endif
+    EOF
+    ```
+
+    The rules live in a hand-written header, so a hand-edited or stale generated header
+    is checked too:
+
+    <!-- c-check: skip -- included only from the generated project_config.h; alone it fails by design -->
+
+    ```c
+    /* config_check.h */
+    #ifndef CONFIG_CHECK_H
+    #define CONFIG_CHECK_H
+
+    #if PROJECT_BOARD_REV != 1 && PROJECT_BOARD_REV != 2
+    #error "Unsupported PROJECT_BOARD_REV"
+    #endif
+
+    #if PROJECT_MAX_CHANNELS == 0u || PROJECT_MAX_CHANNELS > 8u
+    #error "PROJECT_MAX_CHANNELS must be 1..8"
+    #endif
+
+    #if PROJECT_FEATURE_CAN && !PROJECT_HAS_CAN
+    #error "CAN feature selected, but this board has no CAN transceiver"
+    #endif
+
+    #endif
+    ```
+
+    ```text
+    $ sh gen-config.sh rev_a 1 > project_config.h && gcc -std=c17 -Wundef -Werror -c main.c
+    config_check.h:14:2: error: #error "CAN feature selected, but this board has no CAN transceiver"
+    ```
+
+    `rev_a 0` and `rev_b 1` compile. Build with `-Wundef`: in `#if`, an undefined name
+    (for example the typo `PROJECT_FEATURE_CNA`) silently evaluates to 0, and `-Wundef`
+    turns that into a diagnostic.
+
+??? note "Exercise 6: removing a transitive include"
+    `uart.h` included `<stdio.h>` although none of its declarations need it, and
+    `main.c` called `printf` without including `<stdio.h>` itself. Preprocess before and
+    after deleting the include from `uart.h`:
+
+    ```text
+    $ gcc -std=c17 -E main.c > before.i     # with the include
+    $ gcc -std=c17 -E main.c > after.i      # without it
+    $ wc -l before.i after.i
+      644 before.i
+      274 after.i
+    $ gcc -std=c17 -Wall -c main.c
+    main.c:8:9: warning: implicit declaration of function 'printf' [-Wimplicit-function-declaration]
+    main.c:2:1: note: include '<stdio.h>' or provide a declaration of 'printf'
+    ```
+
+    The diff shows eleven headers gone (`stdio.h`, `stdarg.h`, `FILE.h`, ...) and with them
+    every `printf` declaration that `main.c` had been using without asking for it. GCC 13
+    only warns. GCC 14 makes implicit declarations an error. Older or more lenient modes
+    may assume the call returns `int`, which is wrong for any other return type. Either
+    way, the fix belongs in `main.c` (`#include <stdio.h>`), not back in `uart.h`. A smaller
+    `uart.h` is also cheaper to compile for every file that includes it.
+
 ## Common Mistakes
 
 - Treating a header as a compiled module.
