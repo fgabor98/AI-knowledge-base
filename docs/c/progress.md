@@ -73,10 +73,10 @@ When a page is added, it prints the line to add here.
 - [x] [Callbacks And Function Tables](modular-design-and-apis/callbacks-and-function-tables.md)
 - [x] [Architecture Patterns](modular-design-and-apis/architecture-patterns.md)
 
-## Standard Library And Ecosystem
+## Stadard Library And Ecosysntem
 
-- [ ] [Overview](standard-library-and-ecosystem/index.md)
-- [ ] [Standard Library Overview](standard-library-and-ecosystem/standard-library-overview.md)
+- [x] [Overview](standard-library-and-ecosystem/index.md)
+- [x] [Standard Library Overview](standard-library-and-ecosystem/standard-library-overview.md)
 - [ ] [Memory And String APIs](standard-library-and-ecosystem/memory-and-string-apis.md)
 - [ ] [I/O, Diagnostics, And Errors](standard-library-and-ecosystem/io-diagnostics-and-errors.md)
 - [ ] [Numeric, Time, And Character APIs](standard-library-and-ecosystem/numeric-time-and-character-apis.md)
