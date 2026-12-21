@@ -133,6 +133,145 @@ Build a portable diagnostic service with multiple backends:
 5. All backends share severity, timestamp, truncation, and failure semantics.
 6. Measure the cost and context restrictions of each implementation.
 
+### Model Answer
+
+??? note "The diagnostic service, step by step"
+    The shared part decides everything the backends must agree on (step 5):
+
+    ```c
+    /* diag.h */
+    #ifndef DIAG_H
+    #define DIAG_H
+
+    #include <stddef.h>
+    #include <stdint.h>
+
+    enum diag_severity { DIAG_ERROR, DIAG_WARNING, DIAG_INFO };
+
+    struct diag_backend {
+        /* Accepts the whole record or nothing. Returns 0 if accepted. */
+        int (*write)(void *context, const char *record, size_t length);
+        uint32_t (*now_ms)(void);
+        void *context;
+    };
+
+    struct diag {
+        struct diag_backend backend;
+        enum diag_severity threshold;
+        uint32_t dropped;                       /* one task per struct diag */
+    };
+
+    /* Writes "<ms> <E|W|I> <text>\n". Long text is cut and marked with '~'. */
+    void diag_write(struct diag *diag, enum diag_severity severity, const char *text);
+
+    #endif
+    ```
+
+    ```c
+    #include "diag.h"
+
+    #include <assert.h>
+    #include <inttypes.h>
+    #include <stdio.h>
+    #include <string.h>
+
+    #define RECORD_MAX 32u
+
+    void diag_write(struct diag *diag, enum diag_severity severity, const char *text)
+    {
+        char record[RECORD_MAX];
+        size_t length;
+        int needed;
+
+        if (severity > diag->threshold) {
+            return;
+        }
+        needed = snprintf(record, sizeof record, "%" PRIu32 " %c %s\n",
+                          diag->backend.now_ms(), "EWI"[severity], text);
+        if (needed < 0) {
+            diag->dropped++;
+            return;
+        }
+        length = (size_t)needed;
+        if (length >= sizeof record) {
+            length = sizeof record - 1u;
+            record[length - 2u] = '~';
+            record[length - 1u] = '\n';
+        }
+        if (diag->backend.write(diag->backend.context, record, length) != 0) {
+            diag->dropped++;                    /* never retried, never blocks */
+        }
+    }
+
+    /* ---- backend 1: host ---- */
+    static int stderr_write(void *context, const char *record, size_t length)
+    {
+        (void)context;
+        return fwrite(record, 1u, length, stderr) == length ? 0 : -1;
+    }
+
+    /* ---- backend 2: UART queue, reduced to its buffer ---- */
+    struct uart_queue {
+        char data[40];
+        size_t used;
+    };
+
+    static int uart_queue_write(void *context, const char *record, size_t length)
+    {
+        struct uart_queue *queue = context;
+
+        if (length > sizeof queue->data - queue->used) {
+            return -1;
+        }
+        memcpy(queue->data + queue->used, record, length);
+        queue->used += length;
+        return 0;
+    }
+
+    static uint32_t fake_now(void)
+    {
+        return 42u;
+    }
+
+    int main(void)
+    {
+        struct uart_queue queue = { .used = 0u };
+        struct diag host = { { stderr_write, fake_now, NULL }, DIAG_INFO, 0u };
+        struct diag uart = { { uart_queue_write, fake_now, &queue }, DIAG_WARNING, 0u };
+
+        diag_write(&host, DIAG_INFO, "started");
+        diag_write(&uart, DIAG_INFO, "filtered");
+        assert(queue.used == 0u);
+
+        diag_write(&uart, DIAG_ERROR, "a text that is longer than one record");
+        assert(queue.used == RECORD_MAX - 1u);
+        assert(memcmp(queue.data + queue.used - 2u, "~\n", 2u) == 0);
+
+        diag_write(&uart, DIAG_ERROR, "no room left");
+        assert(uart.dropped == 1u && queue.used == RECORD_MAX - 1u);
+        return 0;
+    }
+    ```
+
+    The other steps build on answers from the chapter's pages:
+
+    | Step | Backend | Build on | Allowed context | Main cost |
+    | --- | --- | --- | --- | --- |
+    | 1 | stderr | above | tasks; may block | none that matters on a host |
+    | 2 | UART queue | [ISR-safe ring](io-diagnostics-and-errors.md#model-answers) (exercise 2) | task; the UART ISR drains it | queue RAM |
+    | 3 | RTOS queue | [queue port and fake](common-embedded-libraries.md#model-answers) (exercise 2) | any task; send with timeout 0 | record size × queue depth |
+    | 4 | file descriptor | [`write_all`](posix-and-system-interfaces.md#model-answers) (exercise 1) | tasks; not signal handlers | one system call per record |
+
+    - **Step 6, cost:** the `snprintf` in the shared part dominates flash and stack
+      ([memory exercise 5](memory-and-string-apis.md#model-answers)). If that is too much, send
+      event numbers and format them on the host
+      ([I/O exercise 3](io-diagnostics-and-errors.md#model-answers)).
+    - **Interrupts:** no backend makes `diag_write` ISR-safe, because it formats text. An ISR
+      uses the structured ring and lets a task call `diag_write`.
+    - **Step 4, partial writes:** after a partial write to a file descriptor the record cannot
+      be taken back. The backend must finish the record before the next one, or count it as
+      dropped and start the next record on a new line.
+
 ## Related Topics
 
 - [Language Fundamentals](../language-fundamentals/index.md)

@@ -250,6 +250,436 @@ dlopen and dlsym add runtime symbol and lifetime behavior. They are inappropriat
 6. Define an ioctl structure with size, version, reserved fields, and explicit error translation.
 7. Test mmap and device removal paths without leaking descriptors or mappings.
 
+### Model Answers
+
+Try each exercise before opening its answer. Where an exercise asks you to build
+something, the answer shows one good solution, not the only one.
+
+??? note "Exercise 1: write_all and its tests"
+    A scripted `write` makes the rare cases repeatable:
+
+    ```c
+    #define _POSIX_C_SOURCE 200809L
+    #include <assert.h>
+    #include <errno.h>
+    #include <stddef.h>
+    #include <unistd.h>
+
+    typedef ssize_t (*write_fn)(int fd, const void *data, size_t length);
+
+    /* Returns 0 or -1 with errno set. *written is valid in both cases. */
+    static int write_all(write_fn write_some, int fd, const void *data, size_t length,
+                         size_t *written)
+    {
+        const unsigned char *bytes = data;
+
+        *written = 0u;
+        while (*written < length) {
+            ssize_t n = write_some(fd, bytes + *written, length - *written);
+
+            if (n > 0) {
+                *written += (size_t)n;
+            } else if (n == 0) {
+                errno = EIO;                    /* no progress: do not loop forever */
+                return -1;
+            } else if (errno != EINTR) {
+                return -1;                      /* includes EAGAIN: the caller polls */
+            }
+        }
+        return 0;
+    }
+
+    /* Each step: bytes to accept, or a negative errno value. */
+    static const int *script;
+
+    static ssize_t fake_write(int fd, const void *data, size_t length)
+    {
+        int step = *script++;
+
+        (void)fd;
+        (void)data;
+        if (step < 0) {
+            errno = -step;
+            return -1;
+        }
+        return (size_t)step < length ? (ssize_t)step : (ssize_t)length;
+    }
+
+    int main(void)
+    {
+        size_t written;
+
+        script = (const int[]){ 2, -EINTR, 3 };                 /* partial, interrupted, rest */
+        assert(write_all(fake_write, 1, "hello", 5u, &written) == 0 && written == 5u);
+
+        script = (const int[]){ 2, -EAGAIN };
+        assert(write_all(fake_write, 1, "hello", 5u, &written) == -1);
+        assert(errno == EAGAIN && written == 2u);               /* resume from byte 2 */
+
+        script = NULL;                                          /* must not be called */
+        assert(write_all(fake_write, 1, "", 0u, &written) == 0 && written == 0u);
+        return 0;
+    }
+    ```
+
+    Production code passes `write` itself. The `written` output is what the version above on
+    this page lacks: after `EAGAIN` the caller could not know where to continue, and would send
+    the first bytes twice.
+
+??? note "Exercise 2: a poll loop"
+    ```c
+    #define _POSIX_C_SOURCE 200809L
+    #include <assert.h>
+    #include <errno.h>
+    #include <poll.h>
+    #include <unistd.h>
+
+    enum wait_result { WAIT_DATA, WAIT_CLOSED, WAIT_TIMEOUT, WAIT_ERROR };
+
+    static enum wait_result read_ready(int fd, int timeout_ms, char *data, size_t capacity,
+                                       ssize_t *length)
+    {
+        struct pollfd entry = { .fd = fd, .events = POLLIN };
+        int count;
+
+        do {
+            count = poll(&entry, 1u, timeout_ms);       /* EINTR restarts the full timeout */
+        } while (count < 0 && errno == EINTR);
+
+        if (count < 0 || (entry.revents & (POLLNVAL | POLLERR)) != 0) {
+            return WAIT_ERROR;
+        }
+        if (count == 0) {
+            return WAIT_TIMEOUT;
+        }
+        /* POLLIN or POLLHUP: read decides. Unread data may remain after a hangup. */
+        *length = read(fd, data, capacity);
+        if (*length < 0) {
+            return WAIT_ERROR;
+        }
+        return *length == 0 ? WAIT_CLOSED : WAIT_DATA;
+    }
+
+    int main(void)
+    {
+        int fds[2];
+        char data[8];
+        ssize_t n;
+
+        assert(pipe(fds) == 0);
+        assert(read_ready(fds[0], 10, data, sizeof data, &n) == WAIT_TIMEOUT);
+
+        assert(write(fds[1], "abc", 3u) == 3);
+        close(fds[1]);                                  /* data and hangup together */
+        assert(read_ready(fds[0], 10, data, sizeof data, &n) == WAIT_DATA && n == 3);
+        assert(read_ready(fds[0], 10, data, sizeof data, &n) == WAIT_CLOSED);
+
+        close(fds[0]);
+        assert(read_ready(fds[0], 10, data, sizeof data, &n) == WAIT_ERROR);    /* POLLNVAL */
+        return 0;
+    }
+    ```
+
+    The common mistake is to close on `POLLHUP` before reading, which loses the last data. If
+    the total time matters, compute the remaining timeout from `CLOCK_MONOTONIC` after `EINTR`.
+
+??? note "Exercise 3: an owning opaque device type"
+    ```c
+    /* device.h */
+    #ifndef DEVICE_H
+    #define DEVICE_H
+
+    #include <stddef.h>
+    #include <sys/types.h>
+
+    struct device;
+
+    struct device *device_open(const char *path);       /* NULL on failure, errno set */
+    ssize_t device_read(struct device *device, void *data, size_t capacity);
+    void device_destroy(struct device *device);         /* closes; NULL is allowed */
+
+    #endif
+    ```
+
+    ```c
+    #define _POSIX_C_SOURCE 200809L
+    #include "device.h"
+
+    #include <assert.h>
+    #include <errno.h>
+    #include <fcntl.h>
+    #include <stdlib.h>
+    #include <unistd.h>
+
+    struct device {
+        int fd;                                 /* owned; never handed out */
+    };
+
+    struct device *device_open(const char *path)
+    {
+        struct device *device = malloc(sizeof *device);
+
+        if (device == NULL) {
+            return NULL;
+        }
+        device->fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (device->fd < 0) {
+            int saved = errno;
+            free(device);
+            errno = saved;
+            return NULL;
+        }
+        return device;
+    }
+
+    ssize_t device_read(struct device *device, void *data, size_t capacity)
+    {
+        ssize_t n;
+
+        do {
+            n = read(device->fd, data, capacity);
+        } while (n < 0 && errno == EINTR);
+        return n;
+    }
+
+    void device_destroy(struct device *device)
+    {
+        if (device != NULL) {
+            (void)close(device->fd);            /* never retry: Linux has released the fd */
+            free(device);
+        }
+    }
+
+    int main(void)
+    {
+        char byte = 1;
+        struct device *zero = device_open("/dev/zero");
+
+        assert(zero != NULL && device_read(zero, &byte, 1u) == 1 && byte == 0);
+        device_destroy(zero);
+        device_destroy(NULL);
+        assert(device_open("/dev/does-not-exist") == NULL && errno == ENOENT);
+        return 0;
+    }
+    ```
+
+    There is no `device_fd()` accessor, because a caller could then close the descriptor or
+    keep it after `device_destroy`. If an event loop needs it, document it as borrowed.
+
+??? note "Exercise 4: a serial adapter with an independent parser"
+    The parser sees only bytes, so it runs on any host without a serial port:
+
+    ```c
+    /* line_parser.h */
+    #ifndef LINE_PARSER_H
+    #define LINE_PARSER_H
+
+    #include <stddef.h>
+
+    struct line_parser {
+        char line[64];
+        size_t used;
+        int overflow;
+    };
+
+    /* Feed one byte. Returns 1 when parser->line holds a complete line, -1 when a too
+       long line ended and was discarded, otherwise 0. */
+    int line_parser_feed(struct line_parser *parser, char byte);
+
+    #endif
+    ```
+
+    Only the adapter includes `termios.h`:
+
+    ```c
+    #define _DEFAULT_SOURCE
+    #include <errno.h>
+    #include <fcntl.h>
+    #include <termios.h>
+    #include <unistd.h>
+
+    /* 115200 8N1, raw, no flow control, non-blocking. Returns an owned fd or -1. */
+    int serial_open(const char *path)
+    {
+        struct termios settings;
+        int saved;
+        int fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+
+        if (fd < 0) {
+            return -1;
+        }
+        if (tcgetattr(fd, &settings) != 0) {
+            goto fail;
+        }
+        cfmakeraw(&settings);
+        settings.c_cflag |= CLOCAL | CREAD;
+        settings.c_cflag &= ~(tcflag_t)(CSTOPB | CRTSCTS);
+        if (cfsetspeed(&settings, B115200) != 0
+            || tcsetattr(fd, TCSAFLUSH, &settings) != 0) {
+            goto fail;
+        }
+        return fd;
+
+    fail:
+        saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    ```
+
+    The main loop connects them: `poll`, `read` a block, feed each byte. `read` may split a
+    line anywhere, and the parser does not notice. Raw mode is essential: the default settings
+    echo input and translate `\r`, which corrupts binary protocols.
+
+??? note "Exercise 5: handler flag, self-pipe, and signalfd"
+    | Design | Wakes `poll`? | Portability | Main risk |
+    | --- | --- | --- | --- |
+    | Flag in a handler | only through `EINTR` | ISO C / POSIX | a signal just before `poll` is noticed only at the next wakeup |
+    | Self-pipe | yes | POSIX | the pipe must be non-blocking, and the handler must save `errno` |
+    | `signalfd` | yes | Linux | the signal must be blocked in **all** threads and unblocked before `exec` |
+
+    For a Linux-only daemon with an event loop, use `signalfd`: there is no handler at all, so
+    no async-signal-safety rules. For portable code, use the self-pipe. The flag alone is
+    enough only if the loop has a short timeout, or uses `ppoll`, which unblocks the signal and
+    starts waiting in one atomic step.
+
+??? note "Exercise 6: a versioned ioctl structure"
+    ```c
+    /* sensor_ioctl.h */
+    #ifndef SENSOR_IOCTL_H
+    #define SENSOR_IOCTL_H
+
+    #include <stdint.h>
+    #include <sys/ioctl.h>
+
+    struct sensor_config_v1 {
+        uint32_t size;                          /* sizeof(struct sensor_config_v1) */
+        uint32_t version;                       /* 1 */
+        uint64_t period_ns;                     /* 8-byte aligned at offset 8 */
+        uint32_t channel;
+        uint32_t reserved[3];                   /* must be 0; the driver rejects others */
+    };
+
+    /* Same layout for 32-bit and 64-bit callers: no pointers, no long, no padding. */
+    _Static_assert(sizeof(struct sensor_config_v1) == 32, "ioctl ABI changed");
+
+    #define SENSOR_SET_CONFIG _IOW('s', 1, struct sensor_config_v1)
+
+    #endif
+    ```
+
+    ```c
+    #include "sensor_ioctl.h"
+
+    #include <errno.h>
+
+    enum sensor_result {
+        SENSOR_OK, SENSOR_BAD_CONFIG, SENSOR_BUSY, SENSOR_GONE, SENSOR_UNSUPPORTED, SENSOR_FAILED
+    };
+
+    enum sensor_result sensor_set_config(int fd, uint32_t channel, uint64_t period_ns)
+    {
+        struct sensor_config_v1 config = {      /* reserved fields become 0 */
+            .size = sizeof config, .version = 1u, .period_ns = period_ns, .channel = channel
+        };
+
+        if (ioctl(fd, SENSOR_SET_CONFIG, &config) == 0) {
+            return SENSOR_OK;
+        }
+        switch (errno) {
+        case EINVAL: return SENSOR_BAD_CONFIG;
+        case EBUSY:  return SENSOR_BUSY;
+        case ENODEV: return SENSOR_GONE;
+        case ENOTTY: return SENSOR_UNSUPPORTED; /* this driver does not know the command */
+        default:     return SENSOR_FAILED;
+        }
+    }
+    ```
+
+    Reserved fields can get a meaning later only if the driver rejects nonzero values today.
+    Otherwise old programs that pass garbage would suddenly enable new features.
+
+??? note "Exercise 7: mmap and removal without leaks"
+    ```c
+    #define _POSIX_C_SOURCE 200809L
+    #include <assert.h>
+    #include <fcntl.h>
+    #include <stddef.h>
+    #include <stdlib.h>
+    #include <sys/mman.h>
+    #include <sys/stat.h>
+    #include <unistd.h>
+
+    struct region {
+        void *base;
+        size_t length;
+    };
+
+    /* On failure nothing stays open or mapped. */
+    static int region_open(struct region *region, const char *path)
+    {
+        struct stat status;
+        void *base = MAP_FAILED;
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+        if (fd < 0) {
+            return -1;
+        }
+        if (fstat(fd, &status) == 0 && status.st_size > 0) {
+            base = mmap(NULL, (size_t)status.st_size, PROT_READ, MAP_SHARED, fd, 0);
+        }
+        close(fd);                              /* the mapping stays valid without the fd */
+        if (base == MAP_FAILED) {
+            return -1;
+        }
+        *region = (struct region){ base, (size_t)status.st_size };
+        return 0;
+    }
+
+    static void region_close(struct region *region)
+    {
+        if (region->base != NULL) {
+            munmap(region->base, region->length);
+            *region = (struct region){ NULL, 0u };
+        }
+    }
+
+    static int lowest_free_fd(void)             /* grows if a descriptor leaks */
+    {
+        int fd = dup(0);
+
+        close(fd);
+        return fd;
+    }
+
+    int main(void)
+    {
+        char path[] = "/tmp/region-XXXXXX";
+        struct region region = { NULL, 0u };
+        int fd = mkstemp(path);
+        int before = lowest_free_fd();
+
+        assert(fd >= 0 && region_open(&region, path) == -1);        /* empty: cannot be mapped */
+        assert(write(fd, "data", 4u) == 4);
+        assert(region_open(&region, path) == 0);
+        assert(unlink(path) == 0);                                  /* "removed" while in use */
+        assert(((const char *)region.base)[0] == 'd');              /* still valid */
+        region_close(&region);
+        region_close(&region);                                      /* second call: no effect */
+        assert(region_open(&region, path) == -1);                   /* gone */
+        assert(lowest_free_fd() == before);
+        close(fd);
+        return 0;
+    }
+    ```
+
+    A deleted file stays readable through the mapping, but a **truncated** one does not: access
+    beyond the new end raises `SIGBUS`. A removed device behaves according to its driver:
+    `read` commonly fails with `ENODEV` or `EIO`, `poll` reports `POLLHUP` or `POLLERR`, and
+    access through a mapping may raise `SIGBUS` or return all ones. Handle all of these with the
+    same close path.
+
 ## Common Mistakes
 
 - Calling POSIX APIs from a portable ISO C or bare-metal layer.

@@ -234,6 +234,227 @@ Use it when the mathematical model requires complex values and the target can su
 6. Define an encoding and locale policy for a command parser.
 7. Test tick-to-time conversion for overflow, rounding, and counter wrap.
 
+### Model Answers
+
+Try each exercise before opening its answer. Where an exercise asks you to build
+something, the answer shows one good solution, not the only one.
+
+??? note "Exercise 1: bounded decimal input with strtol"
+    ```c
+    #include <assert.h>
+    #include <errno.h>
+    #include <stdint.h>
+    #include <stdlib.h>
+
+    /* Accepts only decimal digits: no whitespace, no sign, no trailing text. */
+    static int parse_u16(const char *text, uint16_t *value)
+    {
+        char *end;
+        long parsed;
+
+        if (text == NULL || value == NULL || text[0] < '0' || text[0] > '9') {
+            return -1;
+        }
+        errno = 0;
+        parsed = strtol(text, &end, 10);
+        if (*end != '\0' || errno == ERANGE || parsed > UINT16_MAX) {
+            return -1;
+        }
+        *value = (uint16_t)parsed;
+        return 0;
+    }
+
+    int main(void)
+    {
+        static const char *const bad[] = {
+            "", " 1", "+1", "-1", "12x", "12 ", "0x10", "65536", "99999999999999999999"
+        };
+        uint16_t v = 7u;
+
+        for (size_t i = 0u; i < sizeof bad / sizeof bad[0]; i++) {
+            assert(parse_u16(bad[i], &v) == -1 && v == 7u);
+        }
+        assert(parse_u16("0", &v) == 0 && v == 0u);
+        assert(parse_u16("65535", &v) == 0 && v == 65535u);
+        return 0;
+    }
+    ```
+
+    The first-character check is needed because `strtol` skips leading whitespace and accepts
+    a sign. On overflow `strtol` returns `LONG_MAX`, which the range check rejects here
+    anyway; when the destination is as wide as `long`, only `errno == ERANGE` shows it.
+
+??? note "Exercise 2: monotonic tick versus wall clock for a timeout"
+    Use the monotonic tick. A timeout asks "how much time has passed?", and only a clock that
+    nobody adjusts can answer that.
+
+    | Event during a 5 s timeout | Wall clock | Monotonic tick |
+    | --- | --- | --- |
+    | NTP sets the time 1 hour back | waits about 1 hour more | 5 s |
+    | NTP sets the time 1 hour forward | expires at once | 5 s |
+    | Counter wraps | not relevant | correct with `now - start >= timeout` in unsigned arithmetic |
+    | Device sleeps | time continues | depends: the counter may stop |
+
+    On Linux this means `CLOCK_MONOTONIC`, or `CLOCK_BOOTTIME` if sleep must count. Wall-clock
+    time is right for "at 03:00 every day", certificates, and log timestamps.
+
+??? note "Exercise 3: saturating Q15 multiplication"
+    ```c
+    #include <assert.h>
+    #include <stdint.h>
+
+    /* Q15 x Q15 -> Q15, rounded to nearest, saturated. */
+    static int16_t q15_mul_sat(int16_t a, int16_t b)
+    {
+        int32_t product = (int32_t)a * b;                   /* Q30, always fits */
+        int32_t result = (product + (1 << 14)) >> 15;       /* arithmetic shift on GCC/Clang */
+
+        return result > INT16_MAX ? INT16_MAX : (int16_t)result;
+    }
+
+    int main(void)
+    {
+        assert(q15_mul_sat(16384, 16384) == 8192);              /*  0.5 *  0.5 =  0.25 */
+        assert(q15_mul_sat(-16384, 16384) == -8192);
+        assert(q15_mul_sat(INT16_MIN, INT16_MIN) == INT16_MAX); /* -1 * -1: saturates */
+        assert(q15_mul_sat(INT16_MIN, INT16_MAX) == -INT16_MAX);
+        assert(q15_mul_sat(INT16_MAX, INT16_MAX) == 32766);
+        assert(q15_mul_sat(1, 1) == 0 && q15_mul_sat(-1, 1) == 0);
+        return 0;
+    }
+    ```
+
+    Only `-1.0 * -1.0` can exceed the range, because +1.0 does not exist in Q15; no lower
+    bound check is needed. Right-shifting a negative value is implementation-defined, so the
+    negative tests also check the compiler's behavior.
+
+??? note "Exercise 4: cost of sqrtf, sinf, and fixed point"
+    The fixed-point sine uses a 257-entry table (514 bytes) with linear interpolation:
+
+    ```c
+    #include <stdint.h>
+
+    extern const int16_t sine_table[257];       /* 32767 * sin(2 * pi * i / 256) */
+
+    int16_t q15_sin(uint16_t phase)             /* 65536 = one full turn */
+    {
+        unsigned int i = phase >> 8;
+        int32_t fraction = phase & 0xFF;
+
+        return (int16_t)(sine_table[i]
+                         + (sine_table[i + 1u] - sine_table[i]) * fraction / 256);
+    }
+    ```
+
+    Host results (GCC 11 `-O2`, glibc 2.35, Core i5-3570K; loop overhead subtracted):
+
+    | Function | Time per call | Size | Maximum error |
+    | --- | --- | --- | --- |
+    | `sqrtf` | 1.7 ns | one instruction plus an `errno` path | correctly rounded |
+    | `sinf` | 3.0 ns | adds about 2.2 KB to a static image | about 1 ulp |
+    | `q15_sin` | 1.6 ns | small code, 514-byte table | 1.1e-4 |
+
+    With a hardware FPU, fixed point gains little. On a core **without** an FPU, `sinf` runs in
+    software and the order changes clearly. Measure there with the cycle counter
+    (`DWT->CYCCNT` on Cortex-M3 and later) and record the worst case, not the average.
+
+??? note "Exercise 5: ctype with bytes above ASCII"
+    ```c
+    #include <assert.h>
+    #include <ctype.h>
+    #include <stdio.h>
+
+    int main(void)
+    {
+        signed char raw = -1;                   /* the byte 0xFF, read through signed char */
+
+        assert(raw == EOF);                     /* data that looks like end of file (glibc) */
+        assert((unsigned char)raw == 0xFFu);    /* the cast keeps them apart */
+
+        for (int byte = 0x80; byte <= 0xFF; byte++) {
+            assert(isalpha(byte) == 0);         /* valid argument; "C" locale, glibc */
+            assert(isdigit(byte) == 0);
+        }
+        /* isalpha((signed char)0xE1) would pass -31: undefined behavior, so not tested. */
+        return 0;
+    }
+    ```
+
+    glibc's tables also accept indexes from -128, so the missing cast **seems** to work there.
+    Other libraries read outside the table. A passing host test therefore proves nothing about
+    the uncast call; use `-Wchar-subscripts` and code review to find it.
+
+??? note "Exercise 6: encoding and locale policy for a command parser"
+    - **Encoding:** commands are bytes 0x20 to 0x7E, ended by `\n`. Any other byte rejects the
+      whole line. String arguments may contain UTF-8, passed through without interpretation.
+    - **Locale:** none. The parser does not call `ctype.h`, `strtod`, or `setlocale`, so a
+      locale set elsewhere cannot change it.
+    - **Case:** command words are lowercase; there is no case folding.
+    - **Numbers:** decimal integers only. The decimal separator of `strtod` depends on the
+      locale: with `de_DE`, `1.5` parses as `1`.
+    - **Limits:** 80 bytes per line; a longer line is discarded up to the next `\n`.
+
+    ```c
+    #include <stdbool.h>
+
+    static bool is_command_byte(unsigned char c)
+    {
+        return c >= 0x20u && c <= 0x7Eu;
+    }
+
+    static bool is_ascii_digit(unsigned char c)
+    {
+        return c >= '0' && c <= '9';            /* C guarantees that digits are contiguous */
+    }
+    ```
+
+??? note "Exercise 7: tick conversion, rounding, and wrap"
+    ```c
+    #include <assert.h>
+    #include <stdbool.h>
+    #include <stddef.h>
+    #include <stdint.h>
+
+    static bool ticks_to_ms(uint32_t ticks, uint32_t frequency, uint32_t *ms)
+    {
+        if (ms == NULL || frequency == 0u) {
+            return false;
+        }
+        uint64_t scaled = (uint64_t)ticks * 1000u / frequency;
+        if (scaled > UINT32_MAX) {
+            return false;
+        }
+        *ms = (uint32_t)scaled;
+        return true;
+    }
+
+    int main(void)
+    {
+        uint32_t ms;
+
+        assert(ticks_to_ms(UINT32_MAX, 1000u, &ms) && ms == UINT32_MAX);
+        assert(!ticks_to_ms(UINT32_MAX, 999u, &ms));        /* result too large */
+        assert(!ticks_to_ms(1u, 0u, &ms));
+        assert(ticks_to_ms(32767u, 32768u, &ms) && ms == 999u);     /* rounds down */
+
+        /* Converting small steps loses time: 32768 one-tick steps are 1 s, not 0. */
+        uint32_t sum = 0u;
+        for (int i = 0; i < 32768; i++) {
+            assert(ticks_to_ms(1u, 32768u, &ms));
+            sum += ms;
+        }
+        assert(sum == 0u);
+
+        /* Wrap: subtract in ticks first, then convert. */
+        uint32_t start = UINT32_MAX - 499u, now = 500u;
+        assert(ticks_to_ms(now - start, 1000u, &ms) && ms == 1000u);
+        return 0;
+    }
+    ```
+
+    The two rules: accumulate in ticks and convert only for display, and never subtract two
+    **converted** values, because milliseconds do not wrap where the counter does.
+
 ## Common Mistakes
 
 - Using atoi when range and syntax errors matter.

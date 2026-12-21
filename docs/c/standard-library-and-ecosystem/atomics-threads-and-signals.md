@@ -248,6 +248,308 @@ The mechanism must match the scope. C atomics do not replace a scheduler, priori
 6. Identify every resource skipped by a sample longjmp path and rewrite it with explicit cleanup.
 7. Map one RTOS synchronization requirement to C atomics, a queue, a mutex, or an ISR primitive.
 
+### Model Answers
+
+Try each exercise before opening its answer. Where an exercise asks you to build
+something, the answer shows one good solution, not the only one.
+
+??? note "Exercise 1: release/acquire publication"
+    ```c
+    #include <assert.h>
+    #include <stdatomic.h>
+    #include <threads.h>
+
+    #define ROUNDS 100000u
+
+    static unsigned int payload;                /* not atomic: protected by the protocol */
+    static _Atomic unsigned int ready;          /* 1: owned by the consumer, 0: by the producer */
+
+    static int producer(void *context)
+    {
+        (void)context;
+        for (unsigned int i = 1u; i <= ROUNDS; i++) {
+            while (atomic_load_explicit(&ready, memory_order_acquire) != 0u) {
+                thrd_yield();
+            }
+            payload = i;
+            atomic_store_explicit(&ready, 1u, memory_order_release);
+        }
+        return 0;
+    }
+
+    int main(void)
+    {
+        thrd_t thread;
+
+        assert(thrd_create(&thread, producer, NULL) == thrd_success);
+        for (unsigned int i = 1u; i <= ROUNDS; i++) {
+            while (atomic_load_explicit(&ready, memory_order_acquire) == 0u) {
+                thrd_yield();
+            }
+            assert(payload == i);               /* never the old value */
+            atomic_store_explicit(&ready, 0u, memory_order_release);
+        }
+        thrd_join(thread, NULL);
+        return 0;
+    }
+    ```
+
+    A passing run is not proof. x86-64 does not reorder these stores in hardware, so a wrong
+    `memory_order_relaxed` version can pass there and fail on ARM. ThreadSanitizer checks the
+    happens-before relation itself and reports the relaxed version as a data race.
+
+??? note "Exercise 2: counter designs and memory orders"
+    | `atomic_fetch_add` order | Correct count? | Publishes other data? | Use it for |
+    | --- | --- | --- | --- |
+    | relaxed | yes | no | statistics, event counters |
+    | acquire/release | yes | yes, to a thread that reads the new value | reference counts |
+    | sequentially consistent | yes | yes, plus one global order of all seq_cst operations | protocols with several atomics |
+
+    Every variant counts correctly, because atomicity does not depend on the order. On x86-64
+    all three compile to the same `lock` instruction; on ARM the stronger orders use different
+    instructions or add barriers. For a pure counter, choose relaxed because it states the
+    intent: nothing else depends on this value.
+
+??? note "Exercise 3: querying lock-freedom"
+    ```c
+    #include <stdatomic.h>
+    #include <stdint.h>
+    #include <stdio.h>
+
+    struct pair { uint64_t a, b; };
+
+    int main(void)
+    {
+        static _Atomic uint8_t a8;
+        static _Atomic uint32_t a32;
+        static _Atomic uint64_t a64;
+        static _Atomic struct pair a128;
+
+        printf("8:%d 32:%d 64:%d 128:%d\n",
+               atomic_is_lock_free(&a8), atomic_is_lock_free(&a32),
+               atomic_is_lock_free(&a64), atomic_is_lock_free(&a128));
+        return 0;
+    }
+    ```
+
+    GCC 11 on x86-64, linked with `-latomic`, prints `8:1 32:1 64:1 128:0`.
+
+    On a target, check the symbols instead of running code: `nm -u module.o | grep __atomic`.
+    Any `__atomic_*` entry is a library call that may use a lock.
+
+    - **Cortex-M3/M4:** up to 32 bits is lock-free; 64 bits is not.
+    - **Cortex-M0/M0+:** 32-bit loads and stores are fine, but a read-modify-write such as
+      `atomic_fetch_add` becomes a library call.
+
+    If an ISR depends on it, fail the build:
+    `_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "...");`
+
+??? note "Exercise 4: a queue with a predicate loop and shutdown"
+    ```c
+    #include <assert.h>
+    #include <stdbool.h>
+    #include <threads.h>
+
+    #define CAPACITY 4u
+
+    struct queue {
+        mtx_t lock;
+        cnd_t changed;
+        int items[CAPACITY];
+        unsigned int head, count;
+        bool closed;
+    };
+
+    static bool queue_push(struct queue *q, int item)       /* false: closed */
+    {
+        bool accepted;
+
+        mtx_lock(&q->lock);
+        while (q->count == CAPACITY && !q->closed) {
+            cnd_wait(&q->changed, &q->lock);
+        }
+        accepted = !q->closed;
+        if (accepted) {
+            q->items[(q->head + q->count++) % CAPACITY] = item;
+            cnd_broadcast(&q->changed);
+        }
+        mtx_unlock(&q->lock);
+        return accepted;
+    }
+
+    static bool queue_pop(struct queue *q, int *item)       /* false: closed and empty */
+    {
+        bool available;
+
+        mtx_lock(&q->lock);
+        while (q->count == 0u && !q->closed) {
+            cnd_wait(&q->changed, &q->lock);
+        }
+        available = q->count > 0u;
+        if (available) {
+            *item = q->items[q->head];
+            q->head = (q->head + 1u) % CAPACITY;
+            q->count--;
+            cnd_broadcast(&q->changed);
+        }
+        mtx_unlock(&q->lock);
+        return available;
+    }
+
+    static void queue_close(struct queue *q)
+    {
+        mtx_lock(&q->lock);
+        q->closed = true;
+        cnd_broadcast(&q->changed);             /* wake every waiter */
+        mtx_unlock(&q->lock);
+    }
+
+    static int consumer(void *context)
+    {
+        int item, sum = 0;
+
+        while (queue_pop(context, &item)) {
+            sum += item;
+        }
+        return sum;
+    }
+
+    int main(void)
+    {
+        static struct queue q;
+        thrd_t thread;
+        int sum;
+
+        assert(mtx_init(&q.lock, mtx_plain) == thrd_success);
+        assert(cnd_init(&q.changed) == thrd_success);
+        assert(thrd_create(&thread, consumer, &q) == thrd_success);
+        for (int i = 1; i <= 100; i++) {
+            assert(queue_push(&q, i));
+        }
+        queue_close(&q);
+        thrd_join(thread, &sum);
+        assert(sum == 5050);                    /* items queued before close are delivered */
+        assert(!queue_push(&q, 1));
+
+        cnd_destroy(&q.changed);                /* only after the join */
+        mtx_destroy(&q.lock);
+        return 0;
+    }
+    ```
+
+    The shutdown flag is part of both predicates, so no waiter can sleep through a close. The
+    order is fixed: close, join, destroy. One condition variable serves both directions, which
+    is why every change uses `cnd_broadcast` and not `cnd_signal`.
+
+??? note "Exercise 5: a flag instead of logging in the handler"
+    Before: the handler calls `printf("stopping\n")`. If the signal arrives while the main code
+    is inside `printf` or `malloc`, this can deadlock or corrupt their state. After:
+
+    ```c
+    #include <signal.h>
+    #include <stdio.h>
+
+    static volatile sig_atomic_t stop_requested;
+
+    static void handle_signal(int signal_number)
+    {
+        (void)signal_number;
+        stop_requested = 1;
+    }
+
+    int main(void)
+    {
+        if (signal(SIGTERM, handle_signal) == SIG_ERR) {
+            return 1;
+        }
+        for (int i = 0; !stop_requested; i++) {
+            if (i == 3) {
+                raise(SIGTERM);                 /* stands in for an external signal */
+            }
+        }
+        puts("stopping");                       /* normal context: any function is allowed */
+        return 0;
+    }
+    ```
+
+    If the loop blocks, a flag is not enough: a signal that arrives between the check and the
+    blocking call is noticed only after the call returns. See
+    [POSIX exercise 5](posix-and-system-interfaces.md#model-answers).
+
+??? note "Exercise 6: resources skipped by longjmp"
+    <!-- c-check: skip -- deliberately leaking fragment with undeclared helpers -->
+    ```c
+    void update(void)                       /* called below a setjmp(recovery) */
+    {
+        mtx_lock(&config_lock);
+        char *buffer = malloc(256u);
+        FILE *file = fopen("config", "rb");
+        parse(file, buffer);                /* calls longjmp(recovery, 1) on bad input */
+        fclose(file);
+        free(buffer);
+        mtx_unlock(&config_lock);
+    }
+    ```
+
+    The jump skips three releases: the file stays open, the buffer leaks, and the lock stays
+    held, so the **next** `update()` deadlocks. With a status instead of a jump:
+
+    ```c
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <threads.h>
+
+    extern mtx_t config_lock;
+    int parse(FILE *file, char *buffer);        /* 0 on success; no longjmp */
+
+    int update(void)
+    {
+        int status = -1;
+        char *buffer = NULL;
+        FILE *file = NULL;
+
+        if (mtx_lock(&config_lock) != thrd_success) {
+            return -1;
+        }
+        buffer = malloc(256u);
+        if (buffer == NULL) {
+            goto cleanup;
+        }
+        file = fopen("config", "rb");
+        if (file == NULL) {
+            goto cleanup;
+        }
+        status = parse(file, buffer);
+
+    cleanup:
+        if (file != NULL) {
+            fclose(file);
+        }
+        free(buffer);
+        mtx_unlock(&config_lock);
+        return status;
+    }
+    ```
+
+    If `parse` is third-party code that must jump, put the `setjmp` in `update` itself, so the
+    jump lands where the resources are known. Locals changed after `setjmp` must then be
+    `volatile`.
+
+??? note "Exercise 7: mapping a synchronization requirement"
+    Requirement: "The ADC interrupt delivers a sample every 1 ms; the control task must process
+    each one and sleep in between."
+
+    | Candidate | Fits? | Reason |
+    | --- | --- | --- |
+    | C atomic flag | no | one flag cannot hold two samples, and the task would have to poll |
+    | Mutex | no | an ISR must not block, and a mutex has a task as owner |
+    | ISR task notification | partly | wakes the task, but the data needs separate storage |
+    | **RTOS queue, `...FromISR` variant** | yes | copies the sample, wakes the task, and reports overflow |
+
+    Remaining decisions: queue depth = longest delay of the task in ms plus a margin, and a
+    counter for failed sends. At much higher rates, use DMA into a double buffer and one
+    notification per block.
+
 ## Common Mistakes
 
 - Treating volatile as atomic synchronization.

@@ -226,6 +226,340 @@ The wrapper translates error codes, ownership, timing, and types. Keep vendor he
 6. Generate a bounded serialization schema and fuzz malformed input.
 7. Compare a third-party mock with a hardware-in-the-loop test for the same failure.
 
+### Model Answers
+
+Try each exercise before opening its answer. Where an exercise asks you to build
+something, the answer shows one good solution, not the only one.
+
+??? note "Exercise 1: evaluating a vendor HAL call"
+    Example: STM32Cube `HAL_UART_Transmit(&huart, data, size, timeout)` and its DMA variant.
+
+    | Aspect | Finding | Action in the adapter |
+    | --- | --- | --- |
+    | API | returns `HAL_OK`, `HAL_ERROR`, `HAL_BUSY`, or `HAL_TIMEOUT` | translate to project statuses |
+    | Partial result | on timeout the number of sent bytes is not returned | treat the frame as lost |
+    | Ownership | blocking call: buffer is free on return; DMA variant: only after the completion callback | hold a "busy" flag until the callback |
+    | Timing | polls until done or timed out; `HAL_MAX_DELAY` waits forever | never pass `HAL_MAX_DELAY` |
+    | Context | the timeout uses the HAL tick; in an ISR that blocks the tick it never expires | task context only |
+    | Callbacks | one weak function for all UARTs | dispatch by handle in one place |
+    | Version | behavior changes between Cube releases | pin the release, read the silicon errata |
+
+    Result: usable below a project port. The DMA variant on a core with a data cache also needs
+    a cache clean before the transfer, which the HAL does not do.
+
+??? note "Exercise 2: wrapping an RTOS queue, with a host fake"
+    ```c
+    #include <assert.h>
+    #include <stddef.h>
+    #include <string.h>
+
+    struct event { unsigned int id; };
+
+    enum queue_result { QUEUE_OK, QUEUE_FULL, QUEUE_EMPTY };
+
+    struct event_queue_port {
+        enum queue_result (*send)(void *context, const struct event *event,
+                                  unsigned int timeout_ms);
+        enum queue_result (*send_from_isr)(void *context, const struct event *event);
+        enum queue_result (*receive)(void *context, struct event *event,
+                                     unsigned int timeout_ms);
+        void *context;
+    };
+
+    /* ---- host fake: like the real queue, but it can never wait ---- */
+    struct fake_queue {
+        struct event items[2];
+        size_t count;
+        int in_isr;                             /* set by a test that plays the ISR */
+    };
+
+    static enum queue_result push(struct fake_queue *q, const struct event *event)
+    {
+        if (q->count == sizeof q->items / sizeof q->items[0]) {
+            return QUEUE_FULL;
+        }
+        q->items[q->count++] = *event;
+        return QUEUE_OK;
+    }
+
+    static enum queue_result fake_send(void *context, const struct event *event,
+                                       unsigned int timeout_ms)
+    {
+        struct fake_queue *q = context;
+
+        (void)timeout_ms;
+        assert(!q->in_isr);                     /* as strict as the target */
+        return push(q, event);
+    }
+
+    static enum queue_result fake_send_from_isr(void *context, const struct event *event)
+    {
+        struct fake_queue *q = context;
+
+        assert(q->in_isr);
+        return push(q, event);
+    }
+
+    static enum queue_result fake_receive(void *context, struct event *event,
+                                          unsigned int timeout_ms)
+    {
+        struct fake_queue *q = context;
+
+        (void)timeout_ms;
+        assert(!q->in_isr);
+        if (q->count == 0u) {
+            return QUEUE_EMPTY;
+        }
+        *event = q->items[0];
+        memmove(&q->items[0], &q->items[1], --q->count * sizeof q->items[0]);
+        return QUEUE_OK;
+    }
+
+    int main(void)
+    {
+        struct fake_queue fake = { .count = 0u };
+        struct event_queue_port port = { fake_send, fake_send_from_isr, fake_receive, &fake };
+        struct event out;
+
+        assert(port.send(port.context, &(struct event){ 1u }, 0u) == QUEUE_OK);
+        fake.in_isr = 1;
+        assert(port.send_from_isr(port.context, &(struct event){ 2u }) == QUEUE_OK);
+        assert(port.send_from_isr(port.context, &(struct event){ 3u }) == QUEUE_FULL);
+        fake.in_isr = 0;
+        assert(port.receive(port.context, &out, 0u) == QUEUE_OK && out.id == 1u);
+        assert(port.receive(port.context, &out, 0u) == QUEUE_OK && out.id == 2u);
+        assert(port.receive(port.context, &out, 0u) == QUEUE_EMPTY);
+        return 0;
+    }
+    ```
+
+    The FreeRTOS adapter for the ISR variant:
+
+    <!-- c-check: skip -- needs the FreeRTOS headers -->
+    ```c
+    static enum queue_result rtos_send_from_isr(void *context, const struct event *event)
+    {
+        BaseType_t woken = pdFALSE;
+        BaseType_t sent = xQueueSendFromISR((QueueHandle_t)context, event, &woken);
+
+        portYIELD_FROM_ISR(woken);              /* switch at ISR exit if a task woke up */
+        return sent == pdTRUE ? QUEUE_OK : QUEUE_FULL;
+    }
+    ```
+
+    The port uses milliseconds, and the adapter converts with `pdMS_TO_TICKS`. If the port
+    used ticks, a change of the tick rate would silently change every timeout.
+
+??? note "Exercise 3: packet-buffer ownership"
+    At every moment a buffer has exactly one owner, and every transfer is checked:
+
+    ```c
+    #include <assert.h>
+    #include <stdbool.h>
+    #include <stddef.h>
+
+    enum owner { OWNER_POOL, OWNER_RX_DMA, OWNER_PARSER, OWNER_TX_DMA };
+
+    struct packet {
+        enum owner owner;
+        unsigned char data[64];
+    };
+
+    static bool packet_move(struct packet *packet, enum owner from, enum owner to)
+    {
+        if (packet->owner != from) {
+            return false;                       /* double free or use after hand-over */
+        }
+        packet->owner = to;
+        return true;
+    }
+
+    int main(void)
+    {
+        struct packet p = { .owner = OWNER_POOL };
+
+        assert(packet_move(&p, OWNER_POOL, OWNER_RX_DMA));      /* receive armed */
+        assert(packet_move(&p, OWNER_RX_DMA, OWNER_PARSER));    /* receive complete */
+        assert(packet_move(&p, OWNER_PARSER, OWNER_TX_DMA));    /* reply built in place */
+        assert(!packet_move(&p, OWNER_PARSER, OWNER_POOL));     /* bug: parser frees it too */
+        assert(packet_move(&p, OWNER_TX_DMA, OWNER_POOL));      /* transmit complete */
+        return 0;
+    }
+    ```
+
+    | Step | Error path |
+    | --- | --- |
+    | Pool to receive | pool empty: drop the frame and count it; do not wait in the ISR |
+    | Parser | malformed packet: parser to pool, exactly once |
+    | Transmit | failed start: ownership stays with the caller, who frees it |
+
+    If owners change in different contexts, the check and the change must be one atomic step.
+    The same model in lwIP: the `recv` callback owns the `pbuf` and must call `pbuf_free`,
+    except when it returns an error other than `ERR_ABRT`; then the stack keeps it. `pbuf_ref`
+    adds a second owner.
+
+??? note "Exercise 4: a reduced TLS configuration"
+    A starting point for a client with Mbed TLS 3.x (add to the default configuration):
+
+    <!-- c-check: skip -- configuration fragment for Mbed TLS -->
+    ```c
+    #undef  MBEDTLS_SSL_SRV_C                       /* client only */
+    #undef  MBEDTLS_SSL_RENEGOTIATION
+    #define MBEDTLS_SSL_IN_CONTENT_LEN   4096       /* default 16384 */
+    #define MBEDTLS_SSL_OUT_CONTENT_LEN  2048
+    #define MBEDTLS_MEMORY_BUFFER_ALLOC_C           /* static heap, for the measurement */
+    #define MBEDTLS_PLATFORM_MEMORY
+    #define MBEDTLS_MEMORY_DEBUG
+    ```
+
+    Also remove the key exchanges, curves, and ciphers that your server does not use. Then
+    measure one handshake with the real server and its real certificate chain:
+
+    1. **Heap:** `mbedtls_memory_buffer_alloc_max_get` after the handshake gives the peak.
+    2. **Stack:** paint the task stack; public-key operations dominate.
+    3. **Time:** tick difference around `mbedtls_ssl_handshake`, with hardware crypto on and off.
+    4. **Negative cases:** expired certificate, wrong host name, and unknown CA must all **fail**.
+
+    The 4 KB input buffer is safe only if the server sends smaller records, by configuration or
+    through the maximum fragment length extension. Otherwise the connection fails later, on the
+    first large record. Never save memory by removing certificate verification.
+
+??? note "Exercise 5: filesystem power-loss behavior"
+    Test method: a fake medium stops writing after N bytes, and the test tries **every** N. The
+    rule to check: after a restart, the old or the new value is readable, never a mixture. Here
+    with a two-slot update:
+
+    ```c
+    #include <assert.h>
+    #include <stddef.h>
+    #include <stdint.h>
+    #include <string.h>
+
+    struct slot {
+        uint32_t sequence;                      /* 0: never written */
+        uint32_t value;
+        uint32_t check;
+    };
+
+    static struct slot medium[2];
+    static size_t bytes_left;                   /* power fails when this reaches 0 */
+
+    static void medium_write(size_t index, const struct slot *slot)
+    {
+        size_t n = sizeof *slot < bytes_left ? sizeof *slot : bytes_left;
+
+        memcpy(&medium[index], slot, n);        /* possibly a torn write */
+        bytes_left -= n;
+    }
+
+    static uint32_t check_of(const struct slot *s)      /* use a CRC in a product */
+    {
+        return (s->sequence * 2654435761u) ^ (s->value + 0x5A5A5A5Au);
+    }
+
+    static int valid(const struct slot *s)
+    {
+        return s->sequence != 0u && s->check == check_of(s);
+    }
+
+    static const struct slot *newest(void)
+    {
+        const struct slot *a = &medium[0], *b = &medium[1];
+
+        if (valid(a) && valid(b)) {
+            return a->sequence > b->sequence ? a : b;
+        }
+        return valid(a) ? a : valid(b) ? b : NULL;
+    }
+
+    static void save(uint32_t value)
+    {
+        const struct slot *current = newest();
+        struct slot next = { current == NULL ? 1u : current->sequence + 1u, value, 0u };
+
+        next.check = check_of(&next);
+        medium_write(current == &medium[0] ? 1u : 0u, &next);   /* never the valid slot */
+    }
+
+    int main(void)
+    {
+        for (size_t cut = 0u; cut <= sizeof(struct slot); cut++) {
+            memset(medium, 0, sizeof medium);
+            bytes_left = SIZE_MAX;
+            save(111u);
+            bytes_left = cut;
+            save(222u);
+
+            assert(newest() != NULL);
+            assert(newest()->value == 111u || newest()->value == 222u);
+            if (cut == sizeof(struct slot)) {
+                assert(newest()->value == 222u);
+            }
+        }
+        return 0;
+    }
+    ```
+
+    For a real filesystem, put the same cut into its block-write function (`disk_write` in
+    FatFs). The usual sequence on Linux is: write a temporary file, `fsync` it, `rename` it over
+    the old one, `fsync` the directory. FatFs has `f_sync`, but its `f_rename` does not replace
+    an existing file, so two files used as slots are simpler there. Finally, cut the real power
+    on hardware: a storage device may report "written" while the data is still in its cache.
+
+??? note "Exercise 6: a bounded schema and a fuzz target"
+    ```text
+    // sensor.proto                          // sensor.options (nanopb)
+    syntax = "proto3";                       Report.name     max_size:16
+    message Report {                         Report.samples  max_count:8
+      uint32 id = 1;
+      string name = 2;
+      repeated sint32 samples = 3;
+    }
+    ```
+
+    With both limits, nanopb generates fixed arrays: no callbacks and no `malloc`, and
+    `sizeof(Report)` is the memory bound. The fuzz target:
+
+    <!-- c-check: skip -- needs nanopb and the generated sensor.pb.h -->
+    ```c
+    #include <assert.h>
+    #include <pb_decode.h>
+    #include <string.h>
+    #include "sensor.pb.h"
+
+    int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+    {
+        Report report = Report_init_zero;
+        pb_istream_t stream = pb_istream_from_buffer(data, size);
+
+        if (pb_decode(&stream, Report_fields, &report)) {
+            assert(report.samples_count <= 8u);
+            assert(memchr(report.name, '\0', sizeof report.name) != NULL);
+        }
+        return 0;
+    }
+    ```
+
+    Build it with `clang -fsanitize=fuzzer,address,undefined`, and start from a few valid
+    messages plus every truncated prefix of them. A truncated message can still decode
+    successfully, because protobuf fields are optional and there is no length or checksum. The
+    transport must therefore detect truncation.
+
+??? note "Exercise 7: a mock versus a hardware-in-the-loop test"
+    Failure: "the I2C sensor does not acknowledge its address."
+
+    | | Mock (CMock style) | Hardware in the loop |
+    | --- | --- | --- |
+    | Setup | `i2c_read` returns `NACK` on call 3 | a relay disconnects the sensor's SDA line |
+    | Proves | the service retries, reports, and keeps its last value | the driver really produces that status, and the bus recovers |
+    | Cannot find | a driver that returns `TIMEOUT` instead, a stuck bus | rare timing cases, unless they happen to occur |
+    | Speed | milliseconds, in every commit | seconds to minutes, nightly |
+    | Repeatable | exactly | mostly |
+
+    Use both: the mock for every error path of the service, the hardware test for the few
+    assumptions the mock makes. If the hardware shows different behavior, change the mock
+    first, so that the unit tests fail before you fix the code.
+
 ## Common Mistakes
 
 - Letting vendor or RTOS types leak through all application interfaces.

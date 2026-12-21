@@ -262,6 +262,312 @@ Logs can become an information leak. Do not print passwords, keys, tokens, raw p
 5. Inject short writes, disconnected UART, and logger queue overflow.
 6. Review logs for secrets, addresses, unbounded strings, and timing impact.
 
+### Model Answers
+
+Try each exercise before opening its answer. Where an exercise asks you to build
+something, the answer shows one good solution, not the only one.
+
+??? note "Exercise 1: tests for formatting and saved errno"
+    ```c
+    #include <assert.h>
+    #include <errno.h>
+    #include <stdio.h>
+    #include <string.h>
+    #include <wchar.h>
+
+    /* Logging must not change the caller's errno. */
+    static void log_message(const char *message)
+    {
+        int saved = errno;
+
+        fprintf(stderr, "%s\n", message);
+        errno = saved;
+    }
+
+    int main(void)
+    {
+        char b[8];
+
+        /* Width is a minimum, precision limits a string. */
+        assert(snprintf(b, sizeof b, "%5d", -42) == 5 && strcmp(b, "  -42") == 0);
+        assert(snprintf(b, sizeof b, "%.3s", "abcdef") == 3 && strcmp(b, "abc") == 0);
+
+        /* 7 characters fit in 8 bytes; 8 do not. The result is the length needed. */
+        assert(snprintf(b, sizeof b, "%s", "1234567") == 7);
+        const char *volatile longer = "12345678";
+        assert(snprintf(b, sizeof b, "%s", longer) == 8 && strcmp(b, "1234567") == 0);
+
+        /* Negative result: this character does not exist in the "C" locale (glibc). */
+        assert(snprintf(b, sizeof b, "%ls", L"\x0151") < 0);
+
+        errno = ENOENT;
+        log_message("errno must survive this");
+        assert(errno == ENOENT);
+        return 0;
+    }
+    ```
+
+    The negative result is implementation-dependent, so on another libc test the wrapper with
+    an injected failure instead. Check `result < 0` **before** casting to `size_t`: otherwise
+    an error looks like a huge truncation.
+
+??? note "Exercise 2: an ISR-safe structured logger"
+    ```c
+    /* log_ring.h */
+    #ifndef LOG_RING_H
+    #define LOG_RING_H
+
+    #include <stdatomic.h>
+    #include <stdbool.h>
+    #include <stdint.h>
+
+    struct log_record {
+        uint32_t timestamp;
+        uint16_t event;
+        int16_t value;
+    };
+
+    #define LOG_RING_SIZE 4u                    /* power of two */
+
+    /* One producer (a single ISR priority) and one consumer (the log task). */
+    struct log_ring {
+        struct log_record records[LOG_RING_SIZE];
+        _Atomic uint32_t head;                  /* written only by the producer */
+        _Atomic uint32_t tail;                  /* written only by the consumer */
+        _Atomic uint32_t dropped;               /* written only by the producer */
+    };
+
+    /* Never blocks. When full, the new record is dropped and counted. */
+    static inline bool log_ring_push(struct log_ring *ring, struct log_record record)
+    {
+        uint32_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
+
+        if (head - atomic_load_explicit(&ring->tail, memory_order_acquire) == LOG_RING_SIZE) {
+            uint32_t dropped = atomic_load_explicit(&ring->dropped, memory_order_relaxed);
+            atomic_store_explicit(&ring->dropped, dropped + 1u, memory_order_relaxed);
+            return false;
+        }
+        ring->records[head % LOG_RING_SIZE] = record;
+        atomic_store_explicit(&ring->head, head + 1u, memory_order_release);
+        return true;
+    }
+
+    static inline bool log_ring_pop(struct log_ring *ring, struct log_record *record)
+    {
+        uint32_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);
+
+        if (tail == atomic_load_explicit(&ring->head, memory_order_acquire)) {
+            return false;
+        }
+        *record = ring->records[tail % LOG_RING_SIZE];
+        atomic_store_explicit(&ring->tail, tail + 1u, memory_order_release);
+        return true;
+    }
+
+    #endif
+    ```
+
+    ```c
+    #include "log_ring.h"
+
+    #include <assert.h>
+
+    int main(void)
+    {
+        static struct log_ring ring;
+        struct log_record out;
+
+        for (uint16_t i = 0u; i < 6u; i++) {
+            assert(log_ring_push(&ring, (struct log_record){ i, i, 0 }) == (i < 4u));
+        }
+        assert(ring.dropped == 2u);
+        for (uint16_t i = 0u; i < 4u; i++) {
+            assert(log_ring_pop(&ring, &out) && out.event == i);    /* the oldest are kept */
+        }
+        assert(!log_ring_pop(&ring, &out));
+        return 0;
+    }
+    ```
+
+    - **Drop newest** keeps the first events, which usually show the cause. Dropping the
+      oldest would make the ISR write `tail`, and then the ring has two writers for it.
+    - **Nested interrupts break the single-producer rule.** Use one ring per priority, or
+      mask interrupts around the push.
+    - Only plain atomic loads and stores are used, so it also works on a Cortex-M0, which has
+      no atomic read-modify-write instructions.
+
+??? note "Exercise 3: event IDs and a host decoder"
+    On the target, `printf("dma error %d\n", code)` becomes one small record:
+
+    <!-- c-check: skip -- statement fragment, not a translation unit -->
+    ```c
+    log_from_isr(LOG_DMA_ERROR, code);
+    ```
+
+    The strings exist only in the host decoder:
+
+    ```c
+    #include <inttypes.h>
+    #include <stdint.h>
+    #include <stdio.h>
+
+    /* Wire format, little-endian: timestamp (4), event (2), value (2). */
+    #define RECORD_SIZE 8
+
+    static const char *event_name(unsigned int event)
+    {
+        switch (event) {
+        case 1u: return "sensor timeout, channel";
+        case 2u: return "DMA error, code";
+        case 3u: return "configuration rejected, field";
+        default: return NULL;
+        }
+    }
+
+    int main(void)                              /* decoder < log.bin */
+    {
+        uint8_t r[RECORD_SIZE];
+
+        while (fread(r, 1u, sizeof r, stdin) == sizeof r) {
+            uint32_t time = r[0] | (uint32_t)r[1] << 8 | (uint32_t)r[2] << 16
+                          | (uint32_t)r[3] << 24;
+            unsigned int event = r[4] | (unsigned int)r[5] << 8;
+            int value = r[6] | r[7] << 8;
+            const char *name = event_name(event);
+
+            if (value > INT16_MAX) {
+                value -= 65536;
+            }
+            if (name != NULL) {
+                printf("%10" PRIu32 " %s %d\n", time, name, value);
+            } else {
+                printf("%10" PRIu32 " unknown event %u, value %d\n", time, event, value);
+            }
+        }
+        return 0;
+    }
+    ```
+
+    The input `10 27 00 00 02 00 fd ff` prints `     10000 DMA error, code -3`. Event numbers
+    are append-only, because old logs must stay readable. An unknown event is printed, not
+    skipped: it means the decoder is older than the firmware.
+
+??? note "Exercise 4: an assertion policy per build"
+    | Build | On failure | Why |
+    | --- | --- | --- |
+    | Debug | stop in the debugger | the state can be inspected |
+    | Production | save a fault record, go to the safe state, reset | nobody is watching |
+    | Field recovery | save the record, stay in the recovery image | a reset loop would block the repair |
+
+    One macro, one handler per build:
+
+    ```c
+    /* project_assert.h */
+    #ifndef PROJECT_ASSERT_H
+    #define PROJECT_ASSERT_H
+
+    #include <stdint.h>
+
+    /* Chosen at link time: assert_debug.c, assert_production.c, or assert_recovery.c. */
+    _Noreturn void assert_failed(uint16_t module, uint16_t line);
+
+    /* Each .c file defines MODULE_ID. The check is active in every build. */
+    #define PROJECT_ASSERT(condition) \
+        ((condition) ? (void)0 : assert_failed(MODULE_ID, (uint16_t)__LINE__))
+
+    #endif
+    ```
+
+    The condition is evaluated in every build, so a side effect in it does not disappear with
+    `NDEBUG`; it is still bad style. A module number replaces `__FILE__`, which would store
+    path strings in flash. Input validation returns an error and never uses this macro.
+
+??? note "Exercise 5: injected short writes, disconnect, and overflow"
+    ```c
+    #include <assert.h>
+    #include <stddef.h>
+    #include <string.h>
+
+    /* Returns bytes accepted (may be fewer than length), or -1 if disconnected. */
+    typedef int (*sink_fn)(const char *data, size_t length);
+
+    struct logger {
+        char pending[8];
+        size_t used;
+        unsigned int lost;
+    };
+
+    static void logger_put(struct logger *log, const char *data, size_t length)
+    {
+        if (length > sizeof log->pending - log->used) {
+            log->lost++;                        /* whole message dropped */
+            return;
+        }
+        memcpy(log->pending + log->used, data, length);
+        log->used += length;
+    }
+
+    /* One attempt; unsent bytes stay pending for the next call. */
+    static int logger_flush(struct logger *log, sink_fn sink)
+    {
+        int sent = sink(log->pending, log->used);
+
+        if (sent < 0) {
+            return -1;
+        }
+        log->used -= (size_t)sent;
+        memmove(log->pending, log->pending + sent, log->used);
+        return 0;
+    }
+
+    static char line[32];                       /* what arrived on the wire */
+
+    static int short_sink(const char *data, size_t length)      /* at most 3 bytes per call */
+    {
+        size_t n = length < 3u ? length : 3u;
+
+        strncat(line, data, n);
+        return (int)n;
+    }
+
+    static int disconnected_sink(const char *data, size_t length)
+    {
+        (void)data;
+        (void)length;
+        return -1;
+    }
+
+    int main(void)
+    {
+        struct logger log = { .used = 0u };
+
+        logger_put(&log, "hello", 5u);
+        assert(logger_flush(&log, disconnected_sink) == -1 && log.used == 5u);  /* kept */
+        logger_put(&log, "world", 5u);
+        assert(log.lost == 1u && log.used == 5u);                               /* overflow */
+
+        assert(logger_flush(&log, short_sink) == 0 && log.used == 2u);          /* short write */
+        assert(logger_flush(&log, short_sink) == 0 && log.used == 0u);
+        assert(strcmp(line, "hello") == 0);     /* nothing lost or repeated */
+        return 0;
+    }
+    ```
+
+    The logger never retries in a loop. A disconnected UART therefore costs one failed call,
+    not a blocked task, and `lost` tells the reader that the log has gaps.
+
+??? note "Exercise 6: a log review"
+    | Log call | Problem | Fix |
+    | --- | --- | --- |
+    | `log("login %s / %s", user, password)` | secret | log only the result and a user ID |
+    | `log("buffer at %p", buffer)` | address helps an attacker bypass ASLR | log a buffer index |
+    | `log(message_from_peer)` | format-string attack | `log("%s", ...)` |
+    | `log("peer says %s", text)` | unbounded, may contain line breaks | `%.32s`, and escape control characters |
+    | `log("sample %d", x)` in a 10 kHz loop | timing, flooding | a counter, or one summary per second |
+
+    Size the timing impact with the transport: at 115200 baud (8N1) one character takes about
+    87 µs, so a blocking 40-character line costs about 3.5 ms.
+
 ## Common Mistakes
 
 - Treating FILE streams and file descriptors as the same abstraction.
